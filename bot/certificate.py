@@ -66,13 +66,14 @@ def _sans(size: int):
 
 
 def _find_logo_path() -> Optional[str]:
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for rel in (
-        os.path.join("public", "media", "logo.png"),
-        os.path.join("media", "logo.png"),
-        os.path.join("public", "logo.png"),
+    here = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.dirname(here)
+    for candidate in (
+        os.path.join(here, "logo.png"),
+        os.path.join(base, "public", "media", "logo.png"),
+        os.path.join(base, "media", "logo.png"),
+        os.path.join(base, "public", "logo.png"),
     ):
-        candidate = os.path.join(base, rel)
         if os.path.exists(candidate):
             return candidate
     return None
