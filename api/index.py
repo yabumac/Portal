@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import traceback
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -20,7 +21,7 @@ logger = logging.getLogger("whatsapp_bot")
 
 _STARTUP_ERROR = None
 try:
-    from bot import ai_tutor, db, state, whatsapp
+    from bot import ai_tutor, certificate, db, state, whatsapp
     from content import curriculum
     try:
         db.init_db()
@@ -60,6 +61,7 @@ ASSESS = "ai_assess"
 READY_QUIZ = "quiz_ready"
 EXIT_TUTOR = "exit_tutor"
 TUTOR_RESUME = "tutor_resume"
+GET_CERT = "get_certificate"
 ANSWER_PREFIX = "ans:"
 ASSESS_PREFIX = "assess:"
 
@@ -179,6 +181,12 @@ async def _dispatch_admin_get(request: Request, clean_path: str, raw_path: str):
     if any(k in raw_path or k in clean_path for k in ("admin/api/whatsapp-status", "api/admin/whatsapp-status")):
         from api.admin import get_whatsapp_status
         return await get_whatsapp_status(request)
+
+    for prefix in ("admin/api/certificate/", "api/admin/certificate/"):
+        if clean_path.startswith(prefix):
+            cert_part = unquote(clean_path[len(prefix):].strip("/"))
+            from api.admin import get_certificate_file
+            return await get_certificate_file(cert_part, request)
 
     for prefix in ("admin/api/user/", "api/admin/user/"):
         if clean_path.startswith(prefix):
@@ -433,6 +441,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
             state.exit_tutor(wa_id)
         elif phase == "assessment":
             state.abort_assessment(wa_id)
+        elif phase == "profile":
+            state.abort_profile(wa_id)
         await send_menu(wa_id, fresh=False)
         return
 
@@ -445,11 +455,22 @@ async def handle_text(wa_id: str, raw: str) -> None:
         await tutor_chat(wa_id, text)
         return
 
-    # greetings -> intro or resume menu (outside tutor mode; exits assessment if active)
+    # greetings -> intro or resume menu (outside tutor mode; exits assessment/profile if active)
     if low in GREETINGS:
         if phase == "assessment":
             state.abort_assessment(wa_id)
+        elif phase == "profile":
+            state.abort_profile(wa_id)
         await send_menu(wa_id, fresh=True)
+        return
+
+    # teacher profile onboarding mode (Name, School/Region, Subject & Grade)
+    if phase == "profile":
+        if low in MODE_ABORT:
+            state.abort_profile(wa_id)
+            await send_menu(wa_id, fresh=False)
+            return
+        await _handle_profile_submission(wa_id, cur, text)
         return
 
     # assessment mode: A/B/C or 1/2/3 = answer, else prompt retry
@@ -503,7 +524,7 @@ async def handle_text(wa_id: str, raw: str) -> None:
                 await deliver_lesson(wa_id, lesson)
             return
 
-    # lesson phase: check if learner is responding to an interactive reflection question
+    # lesson phase: check if learner is responding to an interactive reflection question or prompt sandbox
     if phase == "lesson":
         awaiting = cur.get("awaiting_response")
         if awaiting in ("what_is_ai", "everyday_ai_use"):
@@ -516,6 +537,31 @@ async def handle_text(wa_id: str, raw: str) -> None:
                 await whatsapp.send_text(wa_id, nudge)
                 return
             await _handle_reflection_submission(wa_id, cur, awaiting, text)
+            return
+
+        if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
+            if low in ("continue", "next", "skip", "pass", "idk", "go", "ready", "quiz", "resume"):
+                if awaiting == "prompt_sandbox":
+                    await whatsapp.send_text(
+                        wa_id,
+                        "Please type a classroom prompt to test in the sandbox first!\n"
+                        "Example: \"Create 3 warm-up questions for Grade 8 Biology using a chalkboard.\"",
+                    )
+                    return
+                if low in LESSON_GO:
+                    await advance_module_step(wa_id)
+                    return
+                await whatsapp.send_buttons(
+                    wa_id,
+                    "Type another classroom prompt to practice, or tap Start Quiz when ready:",
+                    [
+                        {"id": READY_QUIZ, "title": "Start Quiz"},
+                        {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+                    ],
+                    footer="Try another prompt or Start Quiz",
+                )
+                return
+            await _handle_sandbox_submission(wa_id, cur, text)
             return
 
     # lesson or resume shortcuts
@@ -572,6 +618,12 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
             cur = state.get_state(wa_id)
 
         phase = cur.get("phase")
+        if phase == "profile":
+            awaiting_p = cur.get("awaiting_response") or "profile_name"
+            field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+            await send_profile_prompt(wa_id, field_p, cur.get("profile"))
+            return
+
         if phase == "lesson" and button_id in (STEP_CONTINUE, NEXT_STEP, "continue", "next"):
             await advance_module_step(wa_id)
             return
@@ -600,10 +652,42 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
                 await recover_or_start(wa_id)
             return
 
+        # Collect Teacher Profile (Name, School/Region, Subject & Grade) before Module 1 if missing
+        if not state.is_profile_complete(cur):
+            started_state = state.start_profile_onboarding(wa_id, return_to="enroll")
+            awaiting_p = started_state.get("awaiting_response") or "profile_name"
+            field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+            await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
+            return
+
         # Start fresh
         state.start_unit(wa_id, curriculum.DEFAULT_UNIT_ID, restart=False)
         lesson = state.current_lesson(state.get_state(wa_id))
         await deliver_lesson(wa_id, lesson)
+        return
+
+    if button_id == GET_CERT:
+        cur = state.get_state(wa_id)
+        if not state.is_course_complete(cur):
+            await whatsapp.send_text(
+                wa_id,
+                "Please complete Module 1 and pass the quiz first to unlock your completion certificate!",
+            )
+            await send_menu(wa_id, fresh=False)
+            return
+        if not state.is_profile_complete(cur):
+            await whatsapp.send_text(
+                wa_id,
+                "Before we print your official WhatsApp Certificate, let's collect your teacher details:",
+            )
+            started_state = state.start_profile_onboarding(wa_id, return_to="certificate")
+            awaiting_p = started_state.get("awaiting_response") or "profile_name"
+            field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+            await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
+            return
+        await whatsapp.send_text(wa_id, "Generating your official EdTech Hub Completion Certificate now...")
+        await _issue_completion_certificate(wa_id)
+        await _send_completion_buttons(wa_id, state.get_state(wa_id))
         return
 
     if button_id == RESTART:
@@ -736,9 +820,9 @@ async def send_menu(wa_id: str, fresh: bool = True) -> None:
 
     if is_completed:
         buttons = [
+            {"id": GET_CERT, "title": "Get Certificate"},
             {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
             {"id": RESTART, "title": "Review / Restart"},
-            {"id": ASSESS, "title": "Take Survey"},
         ]
     elif has_progress:
         buttons = [
@@ -906,12 +990,35 @@ async def deliver_step(wa_id: str, lesson: dict, step_idx: int) -> None:
 
         await whatsapp.send_buttons(
             wa_id,
-            "Module 1 sections complete! Ready to start the quiz?",
+            "Section 2 complete! Ready for the Hands-On Prompt Practice Sandbox?",
             [
-                {"id": READY_QUIZ, "title": "Start Quiz"},
+                {"id": STEP_CONTINUE, "title": "Continue"},
                 {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
             ],
-            footer="Test your knowledge or ask a question",
+            footer="Tap Continue to practice writing prompts",
+        )
+        return
+
+    if step_idx == 4:
+        # Step 4: Interactive Prompt Practice Sandbox
+        for t in step.get("texts", []):
+            await whatsapp.send_text(wa_id, t)
+            await asyncio.sleep(0.35)
+
+        already_practiced = len(cur.get("sandbox_prompts") or []) > 0
+        cur["step_index"] = 4
+        cur["awaiting_response"] = "prompt_sandbox_done" if already_practiced else "prompt_sandbox"
+        state.set_state(wa_id, cur)
+
+        buttons = [{"id": ASK_TUTOR, "title": "Ask AI Tutor"}]
+        if already_practiced:
+            buttons.insert(0, {"id": READY_QUIZ, "title": "Start Quiz"})
+
+        await whatsapp.send_buttons(
+            wa_id,
+            "Type a classroom prompt in the chat box below to see a live AI preview:",
+            buttons,
+            footer="Type your prompt below" if not already_practiced else "Try another prompt or Start Quiz",
         )
         return
 
@@ -949,6 +1056,7 @@ async def _handle_reflection_submission(wa_id: str, cur: dict, awaiting: str, te
         user_answer=text,
         reference_answer=cfg["reference"],
         mode=awaiting,
+        profile=cur.get("profile"),
     )
     state.record_reflection_answer(wa_id, awaiting, text, feedback_msg)
 
@@ -963,6 +1071,171 @@ async def _handle_reflection_submission(wa_id: str, cur: dict, awaiting: str, te
         ],
         footer="Tap Continue to proceed",
     )
+
+
+async def send_profile_prompt(wa_id: str, field: str, profile: dict | None = None) -> None:
+    """Send the onboarding prompt for a single teacher profile field."""
+    name = ((profile or {}).get("name") or "").strip()
+    prompts = {
+        "name": (
+            "Before we start Module 1, let's set up your *Teacher Profile* (also used on your Completion Certificate).\n\n"
+            "1/3 — Please type your *Full Name*:"
+        ),
+        "school": (
+            f"Nice to meet you{', ' + name if name else ''}!\n\n"
+            "2/3 — Which *School and Region/City* do you teach at?\n"
+            "(Example: Bole Secondary School, Addis Ababa)"
+        ),
+        "subject": (
+            "Great! Almost done.\n\n"
+            "3/3 — What *Subject & Grade Level(s)* do you teach?\n"
+            "(Example: Grade 8 General Science or Primary English)"
+        ),
+    }
+    await whatsapp.send_text(wa_id, prompts.get(field, prompts["name"]))
+
+
+async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
+    """Process one typed profile field (name, school, or subject) and advance flow."""
+    low = text.strip().lower()
+    awaiting = cur.get("awaiting_response") or "profile_name"
+    field = awaiting.replace("profile_", "") if awaiting.startswith("profile_") else "name"
+    if field not in state.PROFILE_FIELDS:
+        field = "name"
+
+    invalid_tokens = {"continue", "next", "skip", "pass", "idk", "ok", "yes", "no", "ready", "start", "enroll"}
+    if len(text.strip()) < 2 or low in invalid_tokens:
+        labels = {
+            "name": "your Full Name (e.g., Abebe Kebede)",
+            "school": "your School and Region/City (e.g., Menelik II School, Addis Ababa)",
+            "subject": "your Subject and Grade Level (e.g., Grade 7 Mathematics)",
+        }
+        await whatsapp.send_text(wa_id, f"Please type {labels[field]} to continue:")
+        return
+
+    res = state.record_profile_field(wa_id, field, text)
+    prof = res.get("profile") or {}
+    if not res.get("done"):
+        await send_profile_prompt(wa_id, res["next_field"], prof)
+        return
+
+    name = (prof.get("name") or "").strip()
+    if res.get("return_to") == "certificate":
+        await whatsapp.send_text(
+            wa_id,
+            f"Thank you, {name}! Generating your official Completion Certificate now...",
+        )
+        await _issue_completion_certificate(wa_id)
+        await _send_completion_buttons(wa_id, state.get_state(wa_id))
+        return
+
+    await whatsapp.send_text(
+        wa_id,
+        f"Profile saved! Welcome aboard, *{name}* ({prof.get('subject', '')}).\n"
+        "Starting Module 1 now:",
+    )
+    await asyncio.sleep(0.3)
+    state.start_unit(wa_id, curriculum.DEFAULT_UNIT_ID, restart=False)
+    lesson = state.current_lesson(state.get_state(wa_id))
+    await deliver_lesson(wa_id, lesson)
+
+
+async def _handle_sandbox_submission(wa_id: str, cur: dict, text: str) -> None:
+    """Evaluate the learner's classroom prompt in the AI sandbox and allow retries or Quiz start."""
+    feedback_msg = await ai_tutor.evaluate_prompt_sandbox(text, profile=cur.get("profile"))
+    state.record_sandbox_prompt(wa_id, text, feedback_msg)
+    await whatsapp.send_text(wa_id, feedback_msg)
+    await asyncio.sleep(0.4)
+    await whatsapp.send_buttons(
+        wa_id,
+        "Nice work practicing! Type another classroom prompt to try again, or tap *Start Quiz* when ready:",
+        [
+            {"id": READY_QUIZ, "title": "Start Quiz"},
+            {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+        ],
+        footer="Try another prompt or Start Quiz",
+    )
+
+
+async def _send_completion_buttons(wa_id: str, cur_state: dict) -> None:
+    """Send the 3 post-completion interactive actions cleanly within Meta's button cap."""
+    has_survey = len(cur_state.get("assessment_answers") or {}) >= len(curriculum.ASSESSMENT)
+    end_buttons = [
+        {"id": GET_CERT, "title": "Get Certificate"},
+        {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+        {"id": RESTART if has_survey else ASSESS, "title": "Review / Restart" if has_survey else "Take Survey"},
+    ]
+    await whatsapp.send_buttons(
+        wa_id,
+        "Course Complete! Choose an option below:",
+        end_buttons,
+        header="Course Complete",
+        footer="Tap an option",
+    )
+
+
+async def _issue_completion_certificate(wa_id: str) -> bool:
+    """Render personalized PNG + PDF certificate and deliver both inside WhatsApp."""
+    cur = state.get_state(wa_id)
+    prof = cur.get("profile") or {}
+    teacher_name = (prof.get("name") or "").strip() or f"Educator {wa_id}"
+    school = (prof.get("school") or "").strip()
+    subject = (prof.get("subject") or "").strip()
+    completed_at = cur.get("completed_at") or datetime.now(timezone.utc).isoformat()
+    cert_id = cur.get("certificate_id") or certificate.make_certificate_id(wa_id, completed_at)
+
+    if cur.get("completed_at") != completed_at or cur.get("certificate_id") != cert_id:
+        cur["completed_at"] = completed_at
+        cur["certificate_id"] = cert_id
+        state.set_state(wa_id, cur)
+
+    try:
+        png_bytes = certificate.generate_certificate_png(
+            teacher_name=teacher_name,
+            school=school,
+            subject=subject,
+            completion_date=completed_at,
+            cert_id=cert_id,
+            wa_id=wa_id,
+        )
+        pdf_bytes = certificate.generate_certificate_pdf(
+            teacher_name=teacher_name,
+            school=school,
+            subject=subject,
+            completion_date=completed_at,
+            cert_id=cert_id,
+            wa_id=wa_id,
+        )
+        safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Educator"
+        caption = (
+            f"Congratulations, {teacher_name}!\n\n"
+            f"Here is your official Certificate of Completion for "
+            f"*Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia*.\n"
+            f"Certificate ID: {cert_id}"
+        )
+        await whatsapp.send_image_bytes(
+            wa_id,
+            png_bytes,
+            caption=caption,
+            filename=f"EdTech_Hub_Certificate_{safe_slug[:32]}.png",
+        )
+        await asyncio.sleep(0.5)
+        await whatsapp.send_document_bytes(
+            wa_id,
+            pdf_bytes,
+            filename=f"EdTech_Hub_Certificate_{safe_slug[:32]}.pdf",
+            caption="Printable PDF version of your Completion Certificate.",
+        )
+        db.log_activity(wa_id, "certificate_issued", f"Issued {cert_id} for {teacher_name}")
+        return True
+    except Exception as exc:
+        logger.error("Failed generating/sending certificate for %s: %s", wa_id, exc, exc_info=True)
+        await whatsapp.send_text(
+            wa_id,
+            f"Your Certificate ID is `{cert_id}`, but we had trouble attaching the file right now. "
+            "Tap *Get Certificate* in a moment to try again.",
+        )
+        return False
 
 
 async def advance_module_step(wa_id: str) -> None:
@@ -984,11 +1257,17 @@ async def advance_module_step(wa_id: str) -> None:
     step_idx = cur.get("step_index", 0)
     awaiting = cur.get("awaiting_response")
 
-    # Enforce typed reflection: user must type their answer before continuing
+    # Enforce typed reflection & sandbox participation before moving forward
     if awaiting in ("what_is_ai", "everyday_ai_use"):
         await whatsapp.send_text(
             wa_id,
             "Please type your answer to the question in the chat box above to continue.",
+        )
+        return
+    if awaiting == "prompt_sandbox":
+        await whatsapp.send_text(
+            wa_id,
+            "Please type at least one practice classroom prompt in the chat box first before starting the quiz!",
         )
         return
 
@@ -1186,19 +1465,20 @@ async def handle_quiz_answer(wa_id: str, answer: str) -> None:
                 await deliver_lesson(wa_id, next_lesson)
             else:
                 updated = state.get_state(wa_id)
-                has_survey = len(updated.get("assessment_answers") or {}) >= len(curriculum.ASSESSMENT)
-                end_buttons = [
-                    {"id": "main_menu", "title": "Main Menu"},
-                    {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-                    {"id": RESTART if has_survey else ASSESS, "title": "Review / Restart" if has_survey else "Take Survey"},
-                ]
-                await whatsapp.send_buttons(
-                    wa_id,
-                    "Course Complete! Choose an option below:",
-                    end_buttons,
-                    header="Course Complete",
-                    footer="Tap an option",
-                )
+                if state.is_profile_complete(updated):
+                    await _issue_completion_certificate(wa_id)
+                    await asyncio.sleep(0.4)
+                    await _send_completion_buttons(wa_id, state.get_state(wa_id))
+                else:
+                    await whatsapp.send_text(
+                        wa_id,
+                        "To personalize and print your official WhatsApp Completion Certificate, "
+                        "please share your teacher details below:",
+                    )
+                    started_state = state.start_profile_onboarding(wa_id, return_to="certificate")
+                    awaiting_p = started_state.get("awaiting_response") or "profile_name"
+                    field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+                    await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
             return
     else:
         hint_msg = result.get("hint") or "Review the lesson materials and key principles, then try again."
@@ -1251,7 +1531,13 @@ async def tutor_chat(wa_id: str, question: str) -> None:
 
     db.log_activity(wa_id, "tutor_query", question[:80])
     history = cur.get("tutor_history") or []
-    answer = await ai_tutor.answer_question(question, section=section, module_title=lesson_title, history=history)
+    answer = await ai_tutor.answer_question(
+        question,
+        section=section,
+        module_title=lesson_title,
+        history=history,
+        profile=cur.get("profile"),
+    )
     state.append_tutor_turn(wa_id, question, answer)
     await whatsapp.send_text(wa_id, answer)
 
@@ -1340,6 +1626,34 @@ async def _send_lesson_resume_prompt(wa_id: str, cur: dict, lesson: dict) -> Non
                     {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
                 ],
                 footer="Tap Continue to proceed",
+            )
+    elif step_idx == 3:
+        await whatsapp.send_buttons(
+            wa_id,
+            "Back to Section 2. Ready for the Hands-On Prompt Practice Sandbox?",
+            [
+                {"id": STEP_CONTINUE, "title": "Continue"},
+                {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+            ],
+            footer="Tap Continue to practice writing prompts",
+        )
+    elif step_idx == 4:
+        if awaiting == "prompt_sandbox":
+            await whatsapp.send_buttons(
+                wa_id,
+                "Back to Prompt Practice Sandbox! Type a classroom prompt below to see a live AI preview:",
+                [{"id": ASK_TUTOR, "title": "Ask AI Tutor"}],
+                footer="Type your prompt below",
+            )
+        else:
+            await whatsapp.send_buttons(
+                wa_id,
+                "Back to Prompt Practice Sandbox. Type another prompt or tap Start Quiz:",
+                [
+                    {"id": READY_QUIZ, "title": "Start Quiz"},
+                    {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+                ],
+                footer="Try another prompt or Start Quiz",
             )
     else:
         await whatsapp.send_buttons(
@@ -1467,7 +1781,12 @@ async def handle_ai_fallback(wa_id: str, question: str) -> None:
 
     logger.info("AI fallback (%s) phase=%s: %s", wa_id, phase, question[:120])
     db.log_activity(wa_id, "free_text_ai", question[:80])
-    answer = await ai_tutor.answer_question(question, section=section, module_title=module_title)
+    answer = await ai_tutor.answer_question(
+        question,
+        section=section,
+        module_title=module_title,
+        profile=cur.get("profile"),
+    )
     await whatsapp.send_text(wa_id, answer)
 
     if phase == "lesson" and lesson:
@@ -1479,7 +1798,7 @@ async def handle_ai_fallback(wa_id: str, question: str) -> None:
             wa_id,
             "You have completed Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia!",
             [
-                {"id": "main_menu", "title": "Main Menu"},
+                {"id": GET_CERT, "title": "Get Certificate"},
                 {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
                 {"id": RESTART, "title": "Review / Restart"},
             ],

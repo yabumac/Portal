@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import os
+from html import escape as _html_escape
 from typing import Optional
 from urllib.parse import parse_qs
 
@@ -278,6 +279,66 @@ async def get_single_user_json(phone_number: str, request: Request):
     return {"user": user, "history": history}
 
 
+@router.get("/api/certificate/{cert_file}")
+async def get_certificate_file(cert_file: str, request: Request):
+    """Render a learner's PNG or PDF Completion Certificate on demand for admin download/preview."""
+    if not is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    raw = str(cert_file or "").strip()
+    lower = raw.lower()
+    if lower.endswith(".pdf"):
+        ext = "pdf"
+        phone = raw[:-4]
+    elif lower.endswith(".png"):
+        ext = "png"
+        phone = raw[:-4]
+    else:
+        ext = "png"
+        phone = raw
+
+    user = db.get_user_state(phone)
+    if not user:
+        raise HTTPException(status_code=404, detail="Learner record not found")
+
+    from bot import certificate
+    prof = user.get("profile") or {}
+    teacher_name = (prof.get("name") or "").strip() or f"Educator {phone}"
+    school = (prof.get("school") or "").strip()
+    subject = (prof.get("subject") or "").strip()
+    completed_at = user.get("completed_at") or user.get("last_seen") or ""
+    cert_id = user.get("certificate_id") or certificate.make_certificate_id(phone, completed_at or None)
+
+    safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Educator"
+    if ext == "pdf":
+        data = certificate.generate_certificate_pdf(
+            teacher_name=teacher_name,
+            school=school,
+            subject=subject,
+            completion_date=completed_at or None,
+            cert_id=cert_id,
+            wa_id=phone,
+        )
+        return Response(
+            content=data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.pdf"'},
+        )
+
+    data = certificate.generate_certificate_png(
+        teacher_name=teacher_name,
+        school=school,
+        subject=subject,
+        completion_date=completed_at or None,
+        cert_id=cert_id,
+        wa_id=phone,
+    )
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.png"'},
+    )
+
+
 @router.post("/api/user/{phone_number}/reset")
 async def reset_single_user(phone_number: str, request: Request):
     if not is_authenticated(request):
@@ -310,8 +371,10 @@ async def test_whatsapp_endpoint(request: Request):
 
 
 def _format_personalized_message(raw_message: str, phone: str, user: Optional[dict]) -> str:
-    """Replace {phone}, {status}, and {progress} tags for an educator."""
+    """Replace {phone}, {name}, {status}, and {progress} tags for an educator."""
     u = user or {}
+    prof = u.get("profile") or {}
+    teacher_name = (prof.get("name") or "").strip() or "Teacher"
     phase = u.get("phase", "active")
     is_grad = phase == "complete" or len(u.get("completed_lessons") or []) >= 1
     phase_label = "Graduated" if is_grad else phase.capitalize()
@@ -319,6 +382,7 @@ def _format_personalized_message(raw_message: str, phone: str, user: Optional[di
     return (
         raw_message
         .replace("{phone}", phone)
+        .replace("{name}", teacher_name)
         .replace("{status}", phase_label)
         .replace("{progress}", progress_str)
     )
@@ -515,6 +579,9 @@ async def export_users_csv(request: Request):
     # Detailed Header Row (1-Module Curriculum)
     headers = [
         "Phone Number (WhatsApp)",
+        "Teacher Name",
+        "School / Region",
+        "Subject & Grade",
         "Learner Status / Phase",
         "Modules Completed Count",
         "Progress (%)",
@@ -529,6 +596,10 @@ async def export_users_csv(request: Request):
         "Module 1 Q3 (Can AI Be Trusted)",
         "Module 1 Reflection: What is AI",
         "Module 1 Reflection: Everyday AI Use",
+        "Prompt Sandbox Attempts",
+        "Prompt Sandbox Submissions",
+        "Certificate ID",
+        "Completed At (UTC)",
         "Quiz Score Summary (Correct/Attempted)",
         "Total Messages / Interactions",
         "First Seen / Registered (UTC)",
@@ -627,9 +698,15 @@ async def export_users_csv(request: Request):
         reflections = u.get("reflection_answers") or {}
         refl_what_is_ai = (reflections.get("what_is_ai") or {}).get("answer") or "Not answered"
         refl_everyday = (reflections.get("everyday_ai_use") or {}).get("answer") or "Not answered"
+        prof = u.get("profile") or {}
+        sandbox = u.get("sandbox_prompts") or []
+        sandbox_texts = " | ".join(str(s.get("prompt") or "") for s in sandbox if isinstance(s, dict)) or "None"
 
         row = [
             phone,
+            prof.get("name") or "",
+            prof.get("school") or "",
+            prof.get("subject") or "",
             phase,
             f"{comp_count} / 1",
             progress_pct,
@@ -642,6 +719,10 @@ async def export_users_csv(request: Request):
             *mod_quiz_cols,
             refl_what_is_ai,
             refl_everyday,
+            len(sandbox),
+            sandbox_texts,
+            u.get("certificate_id") or "",
+            u.get("completed_at") or "",
             quiz_summary_str,
             u.get("total_messages", 0),
             u.get("created_at", ""),
@@ -737,6 +818,10 @@ async def admin_dashboard(request: Request):
             badge_class = "badge-orange"
             badge_text = "Assessment"
             row_category = "assessment"
+        elif phase == "profile":
+            badge_class = "badge-orange"
+            badge_text = "Profile Setup"
+            row_category = "active"
         else:
             badge_class = "badge-gray"
             badge_text = "Idle"
@@ -744,15 +829,29 @@ async def admin_dashboard(request: Request):
 
         assess_badge = "badge-green" if assess_done == "Completed" else "badge-gray"
         clean_phone = phone.replace("+", "").replace(" ", "").replace("-", "")
+        prof = u.get("profile") or {}
+        t_name = _html_escape(str(prof.get("name") or "").strip())
+        t_school = _html_escape(str(prof.get("school") or "").strip())
+        t_subject = _html_escape(str(prof.get("subject") or "").strip())
+        profile_sub = " · ".join(p for p in (t_subject, t_school) if p)
+        cert_btn_html = (
+            f'<a href="/admin/api/certificate/{phone}.pdf" target="_blank" rel="noopener noreferrer" class="btn-action" style="background:#fef3c7;color:#92400e;border:1px solid #f59e0b;font-weight:700;text-decoration:none;" title="View Completion Certificate PDF">Cert</a>'
+            if phase == "complete"
+            else ""
+        )
 
         users_rows_html += f"""
         <tr data-phone="{phone}" data-category="{row_category}">
             <td class="cell-phone">
-                <div style="display:flex;align-items:center;gap:8px;">
-                    <span style="font-weight:700;color:#0f172a;">{phone}</span>
-                    <a href="https://wa.me/{clean_phone}" target="_blank" rel="noopener noreferrer" class="wa-btn" title="Open chat with teacher on WhatsApp">
-                        WhatsApp
-                    </a>
+                <div style="display:flex;flex-direction:column;gap:3px;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                        <span style="font-weight:700;color:#0f172a;">{t_name if t_name else phone}</span>
+                        <a href="https://wa.me/{clean_phone}" target="_blank" rel="noopener noreferrer" class="wa-btn" title="Open chat with teacher on WhatsApp">
+                            WhatsApp
+                        </a>
+                    </div>
+                    <div style="font-size:11px;color:#64748b;font-family:monospace;">{phone if t_name else "No profile name yet"}</div>
+                    {f'<div style="font-size:11px;color:#475569;">{profile_sub}</div>' if profile_sub else ''}
                 </div>
             </td>
             <td><span class="badge {badge_class}"><span class="badge-dot"></span> {badge_text}</span></td>
@@ -770,6 +869,7 @@ async def admin_dashboard(request: Request):
             <td><span class="badge {assess_badge}">{assess_done}</span></td>
             <td class="cell-actions">
                 <button class="btn-action btn-view" onclick="openUserModal('{phone}')">Journey</button>
+                {cert_btn_html}
                 <button class="btn-action" style="background:#22c55e;color:#ffffff;border:1px solid #16a34a;font-weight:600;" onclick="openDirectMessage('{phone}')" title="Send direct custom message to this educator">Message</button>
                 <button class="btn-action btn-reset" onclick="resetUser('{phone}')">Reset</button>
                 <button class="btn-action btn-reset" style="color:#ef4444;border-color:#fecaca;" onclick="deleteUser('{phone}')">Delete</button>
@@ -1919,7 +2019,7 @@ async def admin_dashboard(request: Request):
                     <table id="learnersTable">
                         <thead>
                             <tr>
-                                <th>Phone (WhatsApp)</th>
+                                <th>Educator & WhatsApp</th>
                                 <th>Status</th>
                                 <th>Module Progress</th>
                                 <th>Last Active</th>
@@ -2205,19 +2305,35 @@ async def admin_dashboard(request: Request):
                     badge_class = 'badge-orange';
                     badge_text = 'Assessment';
                     row_category = 'assessment';
+                }} else if (phase === 'profile') {{
+                    badge_class = 'badge-orange';
+                    badge_text = 'Profile Setup';
+                    row_category = 'active';
                 }}
 
                 const assess_badge = assess_done === 'Completed' ? 'badge-green' : 'badge-gray';
                 const clean_phone = phone.replace('+', '').replace(/\\s/g, '').replace(/-/g, '');
+                const prof = u.profile || {{}};
+                const tName = (prof.name || '').trim();
+                const tSchool = (prof.school || '').trim();
+                const tSubject = (prof.subject || '').trim();
+                const profSub = [tSubject, tSchool].filter(Boolean).map(escapeHtml).join(' · ');
+                const certLinkHtml = phase === 'complete'
+                    ? `<a href="${{adminApiUrl('/admin/api/certificate/' + encodeURIComponent(phone) + '.pdf')}}" target="_blank" rel="noopener noreferrer" class="btn-action" style="background:#fef3c7;color:#92400e;border:1px solid #f59e0b;font-weight:700;text-decoration:none;" title="View Completion Certificate PDF">Cert</a>`
+                    : '';
 
                 html += `
                 <tr data-phone="${{safePhone}}" data-category="${{row_category}}">
                     <td class="cell-phone">
-                        <div style="display:flex;align-items:center;gap:8px;">
-                            <span style="font-weight:700;color:#0f172a;">${{safePhone}}</span>
-                            <a href="https://wa.me/${{clean_phone}}" target="_blank" rel="noopener noreferrer" class="wa-btn" title="Open chat with teacher on WhatsApp">
-                                WhatsApp
-                            </a>
+                        <div style="display:flex;flex-direction:column;gap:3px;">
+                            <div style="display:flex;align-items:center;gap:8px;">
+                                <span style="font-weight:700;color:#0f172a;">${{tName ? escapeHtml(tName) : safePhone}}</span>
+                                <a href="https://wa.me/${{clean_phone}}" target="_blank" rel="noopener noreferrer" class="wa-btn" title="Open chat with teacher on WhatsApp">
+                                    WhatsApp
+                                </a>
+                            </div>
+                            <div style="font-size:11px;color:#64748b;font-family:monospace;">${{tName ? safePhone : 'No profile name yet'}}</div>
+                            ${{profSub ? `<div style="font-size:11px;color:#475569;">${{profSub}}</div>` : ''}}
                         </div>
                     </td>
                     <td><span class="badge ${{badge_class}}"><span class="badge-dot"></span> ${{badge_text}}</span></td>
@@ -2235,6 +2351,7 @@ async def admin_dashboard(request: Request):
                     <td><span class="badge ${{assess_badge}}">${{assess_done}}</span></td>
                     <td class="cell-actions">
                         <button class="btn-action btn-view" onclick="openUserModal('${{safePhone}}')">Journey</button>
+                        ${{certLinkHtml}}
                         <button class="btn-action" style="background:#22c55e;color:#ffffff;border:1px solid #16a34a;font-weight:600;" onclick="openDirectMessage('${{safePhone}}')" title="Send direct custom message to this educator">Message</button>
                         <button class="btn-action btn-reset" onclick="resetUser('${{safePhone}}')">Reset</button>
                         <button class="btn-action btn-reset" style="color:#ef4444;border-color:#fecaca;" onclick="deleteUser('${{safePhone}}')">Delete</button>
@@ -2368,17 +2485,37 @@ async def admin_dashboard(request: Request):
                 const refl = u.reflection_answers || {{}};
                 const reflWhat = (refl.what_is_ai && refl.what_is_ai.answer) ? escapeHtml(refl.what_is_ai.answer) : '<span style="color:#94a3b8;">Not answered</span>';
                 const reflDaily = (refl.everyday_ai_use && refl.everyday_ai_use.answer) ? escapeHtml(refl.everyday_ai_use.answer) : '<span style="color:#94a3b8;">Not answered</span>';
+                const prof = u.profile || {{}};
+                const profName = prof.name ? escapeHtml(prof.name) : '<span style="color:#94a3b8;">Not set</span>';
+                const profSchool = prof.school ? escapeHtml(prof.school) : '<span style="color:#94a3b8;">Not set</span>';
+                const profSubject = prof.subject ? escapeHtml(prof.subject) : '<span style="color:#94a3b8;">Not set</span>';
+                const sandbox = u.sandbox_prompts || [];
+                const sandboxHtml = sandbox.length
+                    ? sandbox.map((s, idx) => `<div style="font-size:12px;margin-bottom:6px;padding:8px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"><b>Prompt #${{idx + 1}}:</b> ${{escapeHtml(s.prompt || '')}}</div>`).join('')
+                    : '<span style="color:#94a3b8;font-size:12px;">No sandbox prompts submitted yet</span>';
+                const certSection = u.phase === 'complete'
+                    ? `<div style="display:flex;align-items:center;justify-content:space-between;background:#fefce8;border:1px solid #fde047;padding:12px 14px;border-radius:10px;margin-bottom:14px;">
+                        <div style="font-size:12px;color:#854d0e;"><b>Certificate ID:</b> <span style="font-family:monospace;">${{escapeHtml(u.certificate_id || 'Pending')}}</span></div>
+                        <div style="display:flex;gap:8px;">
+                            <a href="${{adminApiUrl('/admin/api/certificate/' + encodeURIComponent(u.phone_number) + '.png')}}" target="_blank" rel="noopener noreferrer" class="btn-action" style="background:#fff;border:1px solid #ca8a04;color:#854d0e;text-decoration:none;">View PNG</a>
+                            <a href="${{adminApiUrl('/admin/api/certificate/' + encodeURIComponent(u.phone_number) + '.pdf')}}" target="_blank" rel="noopener noreferrer" class="btn-action" style="background:#ca8a04;color:#fff;border:1px solid #a16207;text-decoration:none;">Download PDF</a>
+                        </div>
+                       </div>`
+                    : '';
 
                 modalBody.innerHTML = `
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px;background:#f1f5f9;padding:16px;border-radius:12px;font-size:13px;">
-                        <div><b>Phone:</b> <span style="font-family:monospace;">${{u.phone_number}}</span></div>
+                        <div><b>Teacher Name:</b> ${{profName}}</div>
+                        <div><b>Phone:</b> <span style="font-family:monospace;">${{escapeHtml(u.phone_number)}}</span></div>
+                        <div><b>School / Region:</b> ${{profSchool}}</div>
+                        <div><b>Subject & Grade:</b> ${{profSubject}}</div>
                         <div><b>Status:</b> ${{u.phase.toUpperCase()}}</div>
-                        <div><b>Current Step:</b> ${{u.phase === 'complete' ? 'Course Completed' : (u.lesson_index !== null ? 'Module ' + (u.lesson_index + 1) : 'None')}}</div>
                         <div><b>Total Interactions:</b> ${{u.total_messages || 0}} msgs</div>
                         <div><b>Completed Modules:</b> ${{(u.completed_lessons || []).length}} / ${{data.progression_funnel ? data.progression_funnel.total_modules : 1}}</div>
                         <div><b>Last Active:</b> ${{u.last_seen ? new Date(u.last_seen).toLocaleString() : 'Never'}}</div>
                     </div>
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px;">
+                    ${{certSection}}
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px;">
                         <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:10px;">
                             <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:8px;">Survey Answers</div>
                             ${{surveyRows}}
@@ -2388,6 +2525,10 @@ async def admin_dashboard(request: Request):
                             <div style="font-size:12px;margin-bottom:6px;"><b>What is AI:</b> ${{reflWhat}}</div>
                             <div style="font-size:12px;"><b>Daily AI Use:</b> ${{reflDaily}}</div>
                         </div>
+                    </div>
+                    <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:10px;margin-bottom:18px;">
+                        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:8px;">Prompt Practice Sandbox (${{sandbox.length}})</div>
+                        ${{sandboxHtml}}
                     </div>
                     <h4 style="font-size:14px;margin-bottom:12px;font-weight:700;">Chronological Learning Log (${{hist.length}} actions)</h4>
                     <div style="max-height:300px;overflow-y:auto;">${{histHtml}}</div>

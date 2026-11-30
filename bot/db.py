@@ -722,6 +722,10 @@ def get_analytics_summary() -> dict:
             "assessment_answers": assess_answers,
             "quiz_answers": quiz_answers,
             "reflection_answers": u.get("reflection_answers") or {},
+            "profile": u.get("profile") or {"name": "", "school": "", "subject": ""},
+            "sandbox_prompts": u.get("sandbox_prompts") or [],
+            "certificate_id": u.get("certificate_id") or "",
+            "completed_at": u.get("completed_at") or "",
             "created_at": u.get("created_at", ""),
         })
 

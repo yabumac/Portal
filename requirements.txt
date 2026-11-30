@@ -2,3 +2,4 @@ fastapi
 uvicorn
 httpx
 google-generativeai
+pillow>=10.1.0

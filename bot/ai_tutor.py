@@ -57,9 +57,33 @@ def _get_gemini_api_key() -> Optional[str]:
     return None
 
 
-def _build_system_instruction(section: str = "", module_title: str = "") -> str:
+def _format_profile_context(profile: Optional[dict] = None) -> str:
+    """Format teacher profile fields into a compact personalization line for AI prompts."""
+    if not isinstance(profile, dict):
+        return ""
+    name = str(profile.get("name") or "").strip()
+    school = str(profile.get("school") or "").strip()
+    subject = str(profile.get("subject") or "").strip()
+    parts = []
+    if name:
+        parts.append(f"Name: {name}")
+    if school:
+        parts.append(f"School/Region: {school}")
+    if subject:
+        parts.append(f"Subject & Grade: {subject}")
+    if not parts:
+        return ""
+    return "\nTeacher Profile -> " + " | ".join(parts) + "\n"
+
+
+def _build_system_instruction(
+    section: str = "",
+    module_title: str = "",
+    profile: Optional[dict] = None,
+) -> str:
     current_module_label = module_title.strip() if module_title else "General"
     clean_context = section.strip() if section else ""
+    profile_block = _format_profile_context(profile)
 
     context_block = ""
     if clean_context:
@@ -75,7 +99,9 @@ def _build_system_instruction(section: str = "", module_title: str = "") -> str:
         "jokes, general knowledge, brainstorming, coding, science, everyday life, or teaching and the AI course.\n"
         "Do NOT refuse benign or off-topic questions, do NOT force every reply into a course lecture, "
         "and do NOT impose strict bullet-point templates unless the user asks for a list.\n"
+        "If helpful for a classroom example, gently tailor examples to the teacher's profile when provided.\n"
         "Keep answers concise and readable on a mobile WhatsApp screen."
+        f"{profile_block}"
         f"{context_block}"
     )
 
@@ -509,6 +535,7 @@ async def answer_question(
     section: str = "",
     module_title: str = "",
     history: Optional[list[dict]] = None,
+    profile: Optional[dict] = None,
 ) -> str:
     """
     Answer any user message freely using live Gemini (multi-turn, unrestrictive chatbot).
@@ -516,10 +543,18 @@ async def answer_question(
     """
     diag: dict = {"errors": []}
     api_key = _get_gemini_api_key()
+    sys_instr = _build_system_instruction(section=section, module_title=module_title, profile=profile)
     if api_key:
         try:
             result = await asyncio.wait_for(
-                _call_gemini_fast(question, section, module_title, history=history, diag=diag),
+                _call_gemini_fast(
+                    question,
+                    section,
+                    module_title,
+                    history=history,
+                    diag=diag,
+                    system_instruction=sys_instr,
+                ),
                 timeout=18.0,
             )
             if result:
@@ -548,12 +583,14 @@ async def evaluate_reflection(
     user_answer: str,
     reference_answer: str,
     mode: str = "what_is_ai",
+    profile: Optional[dict] = None,
 ) -> str:
     """
     Generate real-time AI feedback acknowledging what the teacher actually typed,
     constructively guiding improvements when needed, and pairing it cleanly with
     the course's official answer/takeaway.
     """
+    profile_ctx = _format_profile_context(profile)
     coach_sys = (
         "You are a warm, observant Ethiopian teacher trainer giving real-time feedback on a short reflection answer in WhatsApp.\n"
         "Respond directly to what the teacher actually wrote:\n"
@@ -562,6 +599,7 @@ async def evaluate_reflection(
         "3. If their answer is partial, off-track, very brief, or lists a non-AI tool (like a basic calculator), "
         "gently encourage what they tried (e.g., 'Good try connecting it to...') and clarify a stronger perspective or better approach.\n"
         "4. Write ONLY 2 to 3 natural sentences of personalized coaching. Do NOT repeat the official course answer verbatim because it will be appended right after your feedback."
+        f"{profile_ctx}"
     )
     prompt = (
         f"Course Question: {question}\n"
@@ -590,6 +628,73 @@ async def evaluate_reflection(
     if ai_coaching:
         return f"{ai_coaching.strip()}\n\n{label}\n{reference_answer}"
     return f"Thank you for sharing your answer!\n\n{label}\n{reference_answer}"
+
+
+async def evaluate_prompt_sandbox(
+    user_prompt: str,
+    profile: Optional[dict] = None,
+) -> str:
+    """
+    Execute the teacher's classroom prompt in a sandboxed AI preview and provide
+    practical prompt-engineering rubric coaching tailored to Ethiopian classrooms.
+    """
+    profile_ctx = _format_profile_context(profile)
+    sandbox_sys = (
+        "You are an AI Prompt Practice Sandbox & Teacher Trainer for Ethiopian educators inside WhatsApp.\n"
+        "The teacher just typed a classroom prompt they want to test.\n"
+        "Produce TWO short, crystal-clear sections formatted cleanly for mobile WhatsApp (no markdown code blocks):\n\n"
+        "*Sample AI Output (Preview):*\n"
+        "- Directly fulfill their prompt as a practical preview in 4-6 concise lines tailored to Ethiopian schools.\n\n"
+        "*Prompt Coach Feedback:*\n"
+        "- Briefly score/comment on the 3 key ingredients: (1) Grade & Subject, (2) Clear Task, (3) Classroom/Low-Resource Context.\n"
+        "- Praise what worked well and suggest 1 specific improvement they can try if they want to test another version.\n"
+        "Keep the entire reply under ~160 words so it reads comfortably on WhatsApp."
+        f"{profile_ctx}"
+    )
+    prompt_body = f"Teacher's Practice Prompt:\n\"{(user_prompt or '').strip()}\""
+
+    ai_reply = None
+    api_key = _get_gemini_api_key()
+    if api_key:
+        try:
+            ai_reply = await asyncio.wait_for(
+                _call_gemini_fast(
+                    prompt_body,
+                    section="Prompt Practice Sandbox",
+                    module_title="Module 1",
+                    system_instruction=sandbox_sys,
+                ),
+                timeout=18.0,
+            )
+        except Exception as e:
+            logger.warning("Prompt sandbox AI evaluation error (using fallback): %s", e)
+
+    if ai_reply:
+        return ai_reply.strip()
+
+    # Constructive offline fallback when API is unavailable
+    lowered = (user_prompt or "").lower()
+    has_grade = any(k in lowered for k in ("grade", "class", "primary", "secondary", "std", "level"))
+    has_constraint = any(k in lowered for k in ("minute", "chalkboard", "board", "local", "ethiopia", "group", "large", "no internet", "offline"))
+    subject_hint = str((profile or {}).get("subject") or "").strip() or "your subject"
+    missing_tips = []
+    if not has_grade:
+        missing_tips.append("target grade level")
+    if not has_constraint:
+        missing_tips.append("classroom constraints (e.g., 10 mins, chalkboard only)")
+    tip_line = (
+        f"Try adding {' and '.join(missing_tips)} next to make the result even more practical!"
+        if missing_tips
+        else "Great job including both clear context and classroom framing!"
+    )
+    return (
+        "*Sample AI Output (Preview):*\n"
+        f"Here is a classroom-ready starter based on your prompt for {subject_hint}:\n"
+        "1. Think-Pair-Share warm-up on the chalkboard using a familiar local example.\n"
+        "2. Two quick check-for-understanding questions learners can discuss in pairs.\n\n"
+        "*Prompt Coach Feedback:*\n"
+        f"You made a solid start testing a classroom prompt! {tip_line}"
+    )
 
 
 async def diagnose_gemini(test_prompt: Optional[str] = None) -> dict:

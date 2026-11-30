@@ -291,6 +291,87 @@ async def send_list(
     return await _post(payload)
 
 
+def _media_upload_url() -> str:
+    version = os.getenv("GRAPH_API_VERSION", GRAPH_API_VERSION)
+    phone_id = _get_phone_id()
+    return f"https://graph.facebook.com/{version}/{phone_id}/media"
+
+
+async def upload_media(file_bytes: bytes, mime_type: str, filename: str) -> Optional[str]:
+    """Upload raw image/document bytes directly to Meta Cloud API and return media_id."""
+    is_mock = os.getenv("MOCK_SEND", "").strip().lower() in ("1", "true", "yes") or MOCK_SEND
+    if is_mock:
+        logger.info("[MOCK_SEND] would upload %s (%s, %d bytes)", filename, mime_type, len(file_bytes))
+        return f"mock_media_{filename}"
+
+    token = _get_token()
+    phone_id = _get_phone_id()
+    if not token or not phone_id:
+        raise RuntimeError("WhatsApp credentials not configured for media upload.")
+
+    headers = {"Authorization": f"Bearer {token}"}
+    files = {"file": (filename, file_bytes, mime_type)}
+    data = {"messaging_product": "whatsapp", "type": mime_type}
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(_media_upload_url(), headers=headers, data=data, files=files)
+
+    if resp.status_code >= 400:
+        logger.error("Meta media upload failed: %s - %s", resp.status_code, resp.text)
+        return None
+    try:
+        return resp.json().get("id")
+    except Exception:
+        return None
+
+
+async def send_image_bytes(
+    to: str,
+    image_bytes: bytes,
+    caption: Optional[str] = None,
+    filename: str = "certificate.png",
+) -> Optional[httpx.Response]:
+    """Upload PNG/JPEG bytes to Meta Media API and send inline image message."""
+    media_id = await upload_media(image_bytes, "image/png", filename)
+    if not media_id:
+        return None
+    media_obj: dict = {"id": media_id}
+    if caption:
+        media_obj["caption"] = caption
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "image",
+        "image": media_obj,
+    }
+    return await _post(payload)
+
+
+async def send_document_bytes(
+    to: str,
+    doc_bytes: bytes,
+    filename: str,
+    caption: Optional[str] = None,
+    mime_type: str = "application/pdf",
+) -> Optional[httpx.Response]:
+    """Upload PDF/document bytes to Meta Media API and send downloadable document message."""
+    media_id = await upload_media(doc_bytes, mime_type, filename)
+    if not media_id:
+        return None
+    doc_obj: dict = {"id": media_id, "filename": filename}
+    if caption:
+        doc_obj["caption"] = caption
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "document",
+        "document": doc_obj,
+    }
+    return await _post(payload)
+
+
 async def send_media(
     to: str,
     media_type: str,

@@ -7,9 +7,10 @@ Keyed by actual phone number (wa_id) received from WhatsApp.
 
 import copy
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from bot import db
+from bot import certificate, db
 from content import curriculum
 
 logger = logging.getLogger("whatsapp_bot")
@@ -30,6 +31,11 @@ IDLE_STATE = {
     "assessment_index": None,
     "assessment_answers": {},
     "assessment_return_to": None,
+    "profile": {"name": "", "school": "", "subject": ""},
+    "profile_return_to": None,
+    "sandbox_prompts": [],
+    "certificate_id": None,
+    "completed_at": None,
     "total_messages": 0,
 }
 
@@ -49,6 +55,12 @@ def get_state(wa_id: str) -> dict:
     for k, v in IDLE_STATE.items():
         if k not in stored:
             stored[k] = copy.deepcopy(v)
+    prof = stored.get("profile")
+    if not isinstance(prof, dict):
+        stored["profile"] = {"name": "", "school": "", "subject": ""}
+    else:
+        for pk in ("name", "school", "subject"):
+            prof.setdefault(pk, "")
     return stored
 
 
@@ -139,10 +151,12 @@ def start_unit(wa_id: str, unit_id: str = None, restart: bool = False) -> dict:
         "tutor_lesson": None,
         "tutor_history": [],
         "assessment_index": None,
+        "profile_return_to": None,
     })
     if restart:
         state["completed_lessons"] = []
         state["quiz_answers"] = {}
+        state["sandbox_prompts"] = []
         state["lesson_index"] = 0
         state["step_index"] = 0
         state["quiz_question_idx"] = 0
@@ -179,6 +193,7 @@ def open_quiz(wa_id: str) -> dict:
     """Switch user phase to quiz."""
     state = get_state(wa_id)
     state["phase"] = "quiz"
+    state["awaiting_response"] = None
     set_state(wa_id, state)
     lesson = current_lesson(state)
     lesson_title = lesson["title"] if lesson else f"Lesson {state.get('lesson_index', 0)+1}"
@@ -235,12 +250,16 @@ def advance_past_lesson(wa_id: str):
         return "lesson", next_les
 
     # Course completed!
+    completed_at = state.get("completed_at") or datetime.now(timezone.utc).isoformat()
+    cert_id = state.get("certificate_id") or certificate.make_certificate_id(wa_id, completed_at)
     state.update({
         "phase": "complete",
         "lesson_index": len(lesson_ids),
         "step_index": 0,
         "quiz_question_idx": 0,
-        "awaiting_response": None
+        "awaiting_response": None,
+        "completed_at": completed_at,
+        "certificate_id": cert_id,
     })
     set_state(wa_id, state)
     db.log_activity(wa_id, "course_completed", f"Completed all {len(lesson_ids)} modules in {unit_id}!")
@@ -387,6 +406,107 @@ def abort_assessment(wa_id: str) -> None:
     })
     set_state(wa_id, state)
     db.log_activity(wa_id, "assessment_aborted", "Exited AI Self-Assessment")
+
+
+# --- Teacher Profile Onboarding & Sandbox -----------------------------------
+
+PROFILE_FIELDS = ("name", "school", "subject")
+
+
+def is_profile_complete(state: dict) -> bool:
+    """Return True once Name, School/Region, and Subject/Grade are all populated."""
+    prof = (state or {}).get("profile") or {}
+    return all(bool(str(prof.get(k) or "").strip()) for k in PROFILE_FIELDS)
+
+
+def start_profile_onboarding(wa_id: str, return_to: str = "enroll") -> dict:
+    """Begin or resume collecting missing teacher profile fields."""
+    state = get_state(wa_id)
+    prof = state.get("profile") or {}
+    next_field = next((f for f in PROFILE_FIELDS if not str(prof.get(f) or "").strip()), "name")
+    state.update({
+        "phase": "profile",
+        "awaiting_response": f"profile_{next_field}",
+        "profile_return_to": return_to,
+        "tutor_resume": None,
+        "tutor_lesson": None,
+    })
+    set_state(wa_id, state)
+    db.log_activity(wa_id, "profile_started", f"Started teacher profile onboarding (field={next_field}, return_to={return_to})")
+    return state
+
+
+def record_profile_field(wa_id: str, field: str, value: str) -> dict:
+    """Store one profile field and advance to the next missing field or target flow."""
+    state = get_state(wa_id)
+    prof = state.get("profile") or {}
+    clean_val = " ".join(str(value or "").split())[:120]
+    prof[field] = clean_val
+    state["profile"] = prof
+
+    next_field = next((f for f in PROFILE_FIELDS if not str(prof.get(f) or "").strip()), None)
+    return_to = state.get("profile_return_to") or "enroll"
+
+    if next_field is None:
+        state["awaiting_response"] = None
+        state["profile_return_to"] = None
+        if return_to == "certificate" or is_course_complete(state):
+            state["phase"] = "complete"
+            if not state.get("completed_at"):
+                now_iso = datetime.now(timezone.utc).isoformat()
+                state["completed_at"] = now_iso
+                state["certificate_id"] = state.get("certificate_id") or certificate.make_certificate_id(wa_id, now_iso)
+        elif (state.get("step_index") or 0) > 0:
+            state["phase"] = "lesson"
+        else:
+            state["phase"] = "idle"
+        set_state(wa_id, state)
+        db.log_activity(
+            wa_id,
+            "profile_completed",
+            f"Name: {prof.get('name', '')} | School: {prof.get('school', '')} | Subject: {prof.get('subject', '')}",
+        )
+        return {"done": True, "profile": prof, "return_to": return_to}
+
+    state["phase"] = "profile"
+    state["awaiting_response"] = f"profile_{next_field}"
+    set_state(wa_id, state)
+    return {"done": False, "next_field": next_field, "profile": prof, "return_to": return_to}
+
+
+def abort_profile(wa_id: str) -> None:
+    """Exit profile onboarding back to safe phase."""
+    state = get_state(wa_id)
+    if is_course_complete(state):
+        next_phase = "complete"
+    elif (state.get("step_index") or 0) > 0:
+        next_phase = "lesson"
+    else:
+        next_phase = "idle"
+    state.update({
+        "phase": next_phase,
+        "awaiting_response": None,
+        "profile_return_to": None,
+    })
+    set_state(wa_id, state)
+    db.log_activity(wa_id, "profile_aborted", "Exited teacher profile onboarding")
+
+
+def record_sandbox_prompt(wa_id: str, prompt_text: str, response_text: str) -> int:
+    """Record a teacher's prompt sandbox attempt and transition awaiting_response to allow quiz start."""
+    state = get_state(wa_id)
+    entries = list(state.get("sandbox_prompts") or [])
+    entries.append({
+        "prompt": str(prompt_text or "").strip()[:500],
+        "response": str(response_text or "").strip()[:1200],
+    })
+    state["sandbox_prompts"] = entries[-10:]
+    state["phase"] = "lesson"
+    state["step_index"] = 4
+    state["awaiting_response"] = "prompt_sandbox_done"
+    set_state(wa_id, state)
+    db.log_activity(wa_id, "sandbox_practiced", f"Prompt #{len(state['sandbox_prompts'])}: {prompt_text.strip()[:90]}")
+    return len(state["sandbox_prompts"])
 
 
 # --- Reset / Admin helpers ---------------------------------------------------
