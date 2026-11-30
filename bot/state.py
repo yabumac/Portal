@@ -33,6 +33,8 @@ IDLE_STATE = {
     "assessment_return_to": None,
     "profile": {"name": "", "school": "", "subject": ""},
     "profile_return_to": None,
+    "profile_prev_phase": None,
+    "profile_prev_awaiting": None,
     "sandbox_prompts": [],
     "certificate_id": None,
     "completed_at": None,
@@ -152,6 +154,8 @@ def start_unit(wa_id: str, unit_id: str = None, restart: bool = False) -> dict:
         "tutor_history": [],
         "assessment_index": None,
         "profile_return_to": None,
+        "profile_prev_phase": None,
+        "profile_prev_awaiting": None,
     })
     if restart:
         state["completed_lessons"] = []
@@ -420,10 +424,16 @@ def is_profile_complete(state: dict) -> bool:
 
 
 def start_profile_onboarding(wa_id: str, return_to: str = "enroll") -> dict:
-    """Begin or resume collecting missing teacher profile fields."""
+    """Begin or resume collecting missing teacher profile fields, preserving interrupted phase/step."""
     state = get_state(wa_id)
     prof = state.get("profile") or {}
     next_field = next((f for f in PROFILE_FIELDS if not str(prof.get(f) or "").strip()), "name")
+    if state.get("phase") != "profile":
+        orig_phase = state.get("phase") or "idle"
+        if orig_phase == "tutor":
+            orig_phase = state.get("tutor_resume") or "lesson"
+        state["profile_prev_phase"] = orig_phase
+        state["profile_prev_awaiting"] = state.get("awaiting_response")
     state.update({
         "phase": "profile",
         "awaiting_response": f"profile_{next_field}",
@@ -446,20 +456,32 @@ def record_profile_field(wa_id: str, field: str, value: str) -> dict:
 
     next_field = next((f for f in PROFILE_FIELDS if not str(prof.get(f) or "").strip()), None)
     return_to = state.get("profile_return_to") or "enroll"
+    prev_phase = state.get("profile_prev_phase")
+    prev_awaiting = state.get("profile_prev_awaiting")
 
     if next_field is None:
-        state["awaiting_response"] = None
         state["profile_return_to"] = None
+        state["profile_prev_phase"] = None
+        state["profile_prev_awaiting"] = None
         if return_to == "certificate" or is_course_complete(state):
             state["phase"] = "complete"
+            state["awaiting_response"] = None
             if not state.get("completed_at"):
                 now_iso = datetime.now(timezone.utc).isoformat()
                 state["completed_at"] = now_iso
                 state["certificate_id"] = state.get("certificate_id") or certificate.make_certificate_id(wa_id, now_iso)
-        elif (state.get("step_index") or 0) > 0:
+        elif return_to == "resume_quiz":
+            state["phase"] = "quiz"
+            state["awaiting_response"] = None
+        elif return_to in ("resume_lesson", "resume_step_advance"):
             state["phase"] = "lesson"
+            state["awaiting_response"] = prev_awaiting
+        elif prev_phase in ("lesson", "quiz", "assessment") or (state.get("step_index") or 0) > 0:
+            state["phase"] = prev_phase or "lesson"
+            state["awaiting_response"] = prev_awaiting
         else:
             state["phase"] = "idle"
+            state["awaiting_response"] = None
         set_state(wa_id, state)
         db.log_activity(
             wa_id,
@@ -475,18 +497,28 @@ def record_profile_field(wa_id: str, field: str, value: str) -> dict:
 
 
 def abort_profile(wa_id: str) -> None:
-    """Exit profile onboarding back to safe phase."""
+    """Exit profile onboarding back to safe phase without losing interrupted course awaiting state."""
     state = get_state(wa_id)
+    prev_phase = state.get("profile_prev_phase")
+    prev_awaiting = state.get("profile_prev_awaiting")
     if is_course_complete(state):
         next_phase = "complete"
+        next_awaiting = None
+    elif prev_phase in ("lesson", "quiz", "assessment"):
+        next_phase = prev_phase
+        next_awaiting = prev_awaiting
     elif (state.get("step_index") or 0) > 0:
         next_phase = "lesson"
+        next_awaiting = prev_awaiting
     else:
         next_phase = "idle"
+        next_awaiting = None
     state.update({
         "phase": next_phase,
-        "awaiting_response": None,
+        "awaiting_response": next_awaiting,
         "profile_return_to": None,
+        "profile_prev_phase": None,
+        "profile_prev_awaiting": None,
     })
     set_state(wa_id, state)
     db.log_activity(wa_id, "profile_aborted", "Exited teacher profile onboarding")

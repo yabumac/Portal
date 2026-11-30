@@ -511,6 +511,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
     total_avail = curriculum.total_lessons(unit_id_jump)
     for mod_num in range(1, total_avail + 1):
         if low in (f"module {mod_num}", f"mod {mod_num}", f"lesson {mod_num}"):
+            if not state.is_course_complete(cur) and not await _require_profile_or_redirect(wa_id, cur, "enroll"):
+                return
             state.start_unit(wa_id, unit_id_jump, restart=False)
             updated = state.get_state(wa_id)
             if (updated.get("lesson_index") or 0) != (mod_num - 1):
@@ -528,6 +530,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
     if phase == "lesson":
         awaiting = cur.get("awaiting_response")
         if awaiting in ("what_is_ai", "everyday_ai_use"):
+            if not await _require_profile_or_redirect(wa_id, cur, "resume_lesson"):
+                return
             if low in ("continue", "next", "skip", "pass", "idk", "go", "ready", "quiz", "resume"):
                 nudge = (
                     "Please type your answer or thoughts about what AI means to you to continue:"
@@ -540,6 +544,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
             return
 
         if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
+            if not await _require_profile_or_redirect(wa_id, cur, "resume_lesson"):
+                return
             if low in ("continue", "next", "skip", "pass", "idk", "go", "ready", "quiz", "resume"):
                 if awaiting == "prompt_sandbox":
                     await whatsapp.send_text(
@@ -566,6 +572,10 @@ async def handle_text(wa_id: str, raw: str) -> None:
 
     # lesson or resume shortcuts
     if low in LESSON_GO:
+        if not state.is_course_complete(cur):
+            ret = "resume_quiz" if phase == "quiz" else ("resume_lesson" if phase == "lesson" or (cur.get("step_index") or 0) > 0 else "enroll")
+            if not await _require_profile_or_redirect(wa_id, cur, ret):
+                return
         if phase == "quiz":
             await send_quiz(wa_id)
             return
@@ -581,6 +591,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
 
     # quiz phase: letter or option number typed -> answer
     if phase == "quiz" and low in ("a", "b", "c", "d", "1", "2", "3", "4"):
+        if not state.is_course_complete(cur) and not await _require_profile_or_redirect(wa_id, cur, "resume_quiz"):
+            return
         await handle_quiz_answer(wa_id, low.upper())
         return
 
@@ -624,21 +636,35 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
             await send_profile_prompt(wa_id, field_p, cur.get("profile"))
             return
 
-        if phase == "lesson" and button_id in (STEP_CONTINUE, NEXT_STEP, "continue", "next"):
-            await advance_module_step(wa_id)
-            return
-
         lesson_idx = cur.get("lesson_index", 0)
         completed = cur.get("completed_lessons") or []
 
-        # Check if user already has course progress - resume at their exact step/quiz without losing state!
+        # Check if user already has course progress
         has_progress = (
             cur.get("phase") in ("lesson", "quiz", "assessment")
             or (lesson_idx is not None and lesson_idx > 0)
             or (cur.get("step_index") or 0) > 0
             or bool(cur.get("quiz_answers"))
+            or bool(cur.get("assessment_answers"))
             or len(completed) > 0
         )
+
+        # Enforce Teacher Profile Onboarding for BOTH new AND already-enrolled learners!
+        if not state.is_profile_complete(cur):
+            if phase == "quiz":
+                ret = "resume_quiz"
+            elif phase == "lesson" and button_id in (STEP_CONTINUE, NEXT_STEP, "continue", "next"):
+                ret = "resume_step_advance"
+            elif has_progress:
+                ret = "resume_lesson"
+            else:
+                ret = "enroll"
+            await _require_profile_or_redirect(wa_id, cur, ret)
+            return
+
+        if phase == "lesson" and button_id in (STEP_CONTINUE, NEXT_STEP, "continue", "next"):
+            await advance_module_step(wa_id)
+            return
 
         if has_progress:
             state.start_unit(wa_id, curriculum.DEFAULT_UNIT_ID, restart=False)
@@ -650,14 +676,6 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
                 await deliver_lesson(wa_id, lesson)
             else:
                 await recover_or_start(wa_id)
-            return
-
-        # Collect Teacher Profile (Name, School/Region, Subject & Grade) before Module 1 if missing
-        if not state.is_profile_complete(cur):
-            started_state = state.start_profile_onboarding(wa_id, return_to="enroll")
-            awaiting_p = started_state.get("awaiting_response") or "profile_name"
-            field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
-            await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
             return
 
         # Start fresh
@@ -691,7 +709,10 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
         return
 
     if button_id == RESTART:
+        cur = state.get_state(wa_id)
         state.start_unit(wa_id, curriculum.DEFAULT_UNIT_ID, restart=True)
+        if not await _require_profile_or_redirect(wa_id, state.get_state(wa_id), "enroll"):
+            return
         await whatsapp.send_text(wa_id, "Course reset. Starting Module 1:")
         lesson = state.current_lesson(state.get_state(wa_id))
         await deliver_lesson(wa_id, lesson)
@@ -710,6 +731,8 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
         cur = state.get_state(wa_id)
         if state.is_course_complete(cur):
             await recover_or_start(wa_id)
+            return
+        if not await _require_profile_or_redirect(wa_id, cur, "resume_quiz"):
             return
         await send_quiz(wa_id)
         return
@@ -741,6 +764,8 @@ async def handle_button_click(wa_id: str, button_id: str) -> None:
         cur = state.get_state(wa_id)
         if state.is_course_complete(cur):
             await recover_or_start(wa_id)
+            return
+        if not await _require_profile_or_redirect(wa_id, cur, "resume_quiz"):
             return
         await handle_quiz_answer(wa_id, button_id[len(ANSWER_PREFIX):])
         return
@@ -1073,12 +1098,28 @@ async def _handle_reflection_submission(wa_id: str, cur: dict, awaiting: str, te
     )
 
 
+async def _require_profile_or_redirect(wa_id: str, cur: dict, return_to: str) -> bool:
+    """Enforce Teacher Profile Onboarding (Name, School/Region, Subject & Grade) before course steps/certs."""
+    if state.is_profile_complete(cur):
+        return True
+    if cur.get("phase") == "profile":
+        awaiting_p = cur.get("awaiting_response") or "profile_name"
+        field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+        await send_profile_prompt(wa_id, field_p, cur.get("profile"))
+        return False
+    started_state = state.start_profile_onboarding(wa_id, return_to=return_to)
+    awaiting_p = started_state.get("awaiting_response") or "profile_name"
+    field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+    await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
+    return False
+
+
 async def send_profile_prompt(wa_id: str, field: str, profile: dict | None = None) -> None:
     """Send the onboarding prompt for a single teacher profile field."""
     name = ((profile or {}).get("name") or "").strip()
     prompts = {
         "name": (
-            "Before we start Module 1, let's set up your *Teacher Profile* (also used on your Completion Certificate).\n\n"
+            "Let's set up your *Teacher Profile* first (used for personalized examples and your Completion Certificate).\n\n"
             "1/3 — Please type your *Full Name*:"
         ),
         "school": (
@@ -1096,7 +1137,7 @@ async def send_profile_prompt(wa_id: str, field: str, profile: dict | None = Non
 
 
 async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
-    """Process one typed profile field (name, school, or subject) and advance flow."""
+    """Process one typed profile field (name, school, or subject) and resume/start the target flow."""
     low = text.strip().lower()
     awaiting = cur.get("awaiting_response") or "profile_name"
     field = awaiting.replace("profile_", "") if awaiting.startswith("profile_") else "name"
@@ -1120,13 +1161,42 @@ async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
         return
 
     name = (prof.get("name") or "").strip()
-    if res.get("return_to") == "certificate":
+    ret = res.get("return_to") or "enroll"
+    updated = state.get_state(wa_id)
+
+    if ret == "certificate" or state.is_course_complete(updated):
         await whatsapp.send_text(
             wa_id,
-            f"Thank you, {name}! Generating your official Completion Certificate now...",
+            f"Thank you, *{name}*! Generating your official EdTech Hub Completion Certificate now...",
         )
         await _issue_completion_certificate(wa_id)
         await _send_completion_buttons(wa_id, state.get_state(wa_id))
+        return
+
+    if ret == "resume_quiz":
+        await whatsapp.send_text(wa_id, f"Profile saved, *{name}*! Continuing your Module 1 Quiz:")
+        await asyncio.sleep(0.3)
+        await send_quiz(wa_id)
+        return
+
+    if ret == "resume_step_advance":
+        await whatsapp.send_text(wa_id, f"Profile saved, *{name}*! Continuing Module 1:")
+        await asyncio.sleep(0.3)
+        lesson = state.current_lesson(updated)
+        if updated.get("awaiting_response") in ("what_is_ai", "everyday_ai_use", "prompt_sandbox") and lesson:
+            await _send_lesson_resume_prompt(wa_id, updated, lesson)
+        else:
+            await advance_module_step(wa_id)
+        return
+
+    if ret == "resume_lesson":
+        await whatsapp.send_text(wa_id, f"Profile saved, *{name}*! Picking up right where you left off:")
+        await asyncio.sleep(0.3)
+        lesson = state.current_lesson(updated)
+        if lesson:
+            await deliver_lesson(wa_id, lesson)
+        else:
+            await recover_or_start(wa_id)
         return
 
     await whatsapp.send_text(
@@ -1178,7 +1248,14 @@ async def _issue_completion_certificate(wa_id: str) -> bool:
     """Render personalized PNG + PDF certificate and deliver both inside WhatsApp."""
     cur = state.get_state(wa_id)
     prof = cur.get("profile") or {}
-    teacher_name = (prof.get("name") or "").strip() or f"Educator {wa_id}"
+    teacher_name = (prof.get("name") or "").strip()
+    if not teacher_name or not state.is_profile_complete(cur):
+        started_state = state.start_profile_onboarding(wa_id, return_to="certificate")
+        awaiting_p = started_state.get("awaiting_response") or "profile_name"
+        field_p = awaiting_p.replace("profile_", "") if awaiting_p.startswith("profile_") else "name"
+        await send_profile_prompt(wa_id, field_p, started_state.get("profile"))
+        return False
+
     school = (prof.get("school") or "").strip()
     subject = (prof.get("subject") or "").strip()
     completed_at = cur.get("completed_at") or datetime.now(timezone.utc).isoformat()
@@ -1206,11 +1283,10 @@ async def _issue_completion_certificate(wa_id: str) -> bool:
             cert_id=cert_id,
             wa_id=wa_id,
         )
-        safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Educator"
+        safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Certificate"
         caption = (
             f"Congratulations, {teacher_name}!\n\n"
-            f"Here is your official Certificate of Completion for "
-            f"*Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia*.\n"
+            f"Here is your official EdTech Hub Certificate of Completion for *AI for Teachers*.\n"
             f"Certificate ID: {cert_id}"
         )
         await whatsapp.send_image_bytes(
@@ -1699,6 +1775,14 @@ async def resume_from_tutor(wa_id: str) -> None:
             wa_id,
             "You have completed Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia! Returning to the main menu.",
         )
+        await exit_tutor_flow(wa_id)
+        return
+    if not state.is_profile_complete(cur):
+        state.exit_tutor(wa_id)
+        updated = state.get_state(wa_id)
+        ret = "resume_quiz" if updated.get("phase") == "quiz" else "resume_lesson"
+        await _require_profile_or_redirect(wa_id, updated, ret)
+        return
     await exit_tutor_flow(wa_id)
 
 
@@ -1748,6 +1832,8 @@ async def handle_assessment_answer(wa_id: str, letter: str) -> None:
             )
             await asyncio.sleep(0.4)
             updated = state.get_state(wa_id)
+            if not await _require_profile_or_redirect(wa_id, updated, "resume_lesson"):
+                return
             lesson = state.current_lesson(updated)
             if lesson:
                 await deliver_step(wa_id, lesson, 1)
@@ -1831,6 +1917,13 @@ async def recover_or_start(wa_id: str) -> None:
             "or review and restart the module below:",
         )
         await send_menu(wa_id, fresh=False)
+        return
+
+    if not await _require_profile_or_redirect(
+        wa_id,
+        cur,
+        "resume_lesson" if (cur.get("step_index") or 0) > 0 or cur.get("phase") == "lesson" else "enroll",
+    ):
         return
 
     # Check if there is a valid lesson

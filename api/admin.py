@@ -302,7 +302,7 @@ async def get_certificate_file(cert_file: str, request: Request):
 
     from bot import certificate
     prof = user.get("profile") or {}
-    teacher_name = (prof.get("name") or "").strip() or f"Educator {phone}"
+    teacher_name = (prof.get("name") or "").strip() or "Valued Educator"
     school = (prof.get("school") or "").strip()
     subject = (prof.get("subject") or "").strip()
     completed_at = user.get("completed_at") or user.get("last_seen") or ""
