@@ -111,45 +111,43 @@ def _draw_centered(draw: ImageDraw.ImageDraw, y: int, text: str, font, fill):
 
 
 def _paste_circular_verified_logo(img: Image.Image, draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
-    """Render the Verified Seal centered at (cx, cy) featuring the circular company logo."""
-    radius = 66
-    # Outer metallic gold ring & crisp white circular medallion
-    draw.ellipse([cx - radius - 8, cy - radius - 8, cx + radius + 8, cy + radius + 8], fill=_GOLD, outline=_NAVY, width=3)
-    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=_WHITE, outline=_GOLD_DARK, width=2)
-
+    """Render the company logo cleanly at full size without any outer bronze ring or edge cropping."""
     logo_path = _find_logo_path()
+    logo_dia = 114
+    half_dia = logo_dia // 2
+    logo_cy = cy - 12
+
     if logo_path:
         try:
             logo = Image.open(logo_path).convert("RGBA")
-            # Crop tightly to non-white circular content so non-square margins stay dead-center
+            # Trim only outer empty whitespace, preserving 100% of the logo graphic & circle edge
             rgb = logo.convert("RGB")
-            non_white = rgb.point(lambda p: 255 if p < 240 else 0).convert("L")
+            non_white = rgb.point(lambda p: 255 if p < 245 else 0).convert("L")
             bbox = non_white.getbbox()
             if bbox:
                 bw = bbox[2] - bbox[0]
                 bh = bbox[3] - bbox[1]
-                side = min(bw, bh)
+                side = max(bw, bh) + 8
                 cx_l = (bbox[0] + bbox[2]) // 2
                 cy_l = (bbox[1] + bbox[3]) // 2
-                # Inset by ~5% to remove the outer thin hairline ring cleanly inside our gold medallion
-                half = max(10, int(side * 0.450))
-                logo = logo.crop((cx_l - half, cy_l - half, cx_l + half, cy_l + half))
-            dia = (radius - 5) * 2
-            logo_resized = logo.resize((dia, dia), Image.Resampling.LANCZOS)
-            mask = Image.new("L", (dia, dia), 0)
-            ImageDraw.Draw(mask).ellipse([0, 0, dia, dia], fill=255)
-            img.paste(logo_resized, (cx - (dia // 2), cy - (dia // 2)), mask)
+                sq = Image.new("RGBA", (side, side), _WHITE + (255,))
+                sq.paste(logo, ((side // 2) - cx_l, (side // 2) - cy_l), logo)
+                logo = sq
+            logo_resized = logo.resize((logo_dia, logo_dia), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (logo_dia, logo_dia), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, logo_dia, logo_dia], fill=255)
+            img.paste(logo_resized, (cx - half_dia, logo_cy - half_dia), mask)
         except Exception:
-            draw.text((cx, cy - 6), "EDTECH HUB", font=_sans_bold(15), fill=_NAVY, anchor="mm")
+            draw.text((cx, logo_cy), "EDTECH HUB", font=_sans_bold(15), fill=_NAVY, anchor="mm")
     else:
-        draw.text((cx, cy - 6), "EDTECH HUB", font=_sans_bold(15), fill=_NAVY, anchor="mm")
+        draw.text((cx, logo_cy), "EDTECH HUB", font=_sans_bold(15), fill=_NAVY, anchor="mm")
 
-    # Gold "VERIFIED" ribbon badge neatly anchored at the base of the logo seal
-    pill_w, pill_h = 114, 28
-    px0, py0 = cx - pill_w // 2, cy + radius - 14
+    # Crisp "VERIFIED" badge placed cleanly below the logo so no edge is overlapped or cropped
+    pill_w, pill_h = 108, 24
+    px0, py0 = cx - pill_w // 2, logo_cy + half_dia + 8
     px1, py1 = cx + pill_w // 2, py0 + pill_h
-    draw.rounded_rectangle([px0, py0, px1, py1], radius=14, fill=_NAVY, outline=_GOLD, width=2)
-    draw.text((cx, (py0 + py1) // 2), "VERIFIED", font=_sans_bold(14), fill=_WHITE, anchor="mm")
+    draw.rounded_rectangle([px0, py0, px1, py1], radius=12, fill=_NAVY)
+    draw.text((cx, (py0 + py1) // 2), "VERIFIED", font=_sans_bold(13), fill=_WHITE, anchor="mm")
 
 
 def render_certificate_image(
@@ -210,12 +208,12 @@ def render_certificate_image(
         _draw_centered(draw, 540, meta_line, meta_font, _SLATE)
 
     # Course citation
-    _draw_centered(draw, 616, "For successfully completing all modules and hands-on prompt practice in", _sans(22), _MUTED)
+    _draw_centered(draw, 616, "For successfully completing Module 1 in", _sans(22), _MUTED)
     _draw_centered(draw, 682, "AI for Teachers", _serif_bold(42), _DEEP_BLUE)
     _draw_centered(
         draw,
         740,
-        "AI Foundations  |  Classroom Integration  |  Prompt Practice Sandbox  |  Assessment",
+        "AI Foundations  |  Classroom Integration  |  Module Assessment",
         _sans(19),
         _MUTED,
     )

@@ -182,6 +182,11 @@ async def _dispatch_admin_get(request: Request, clean_path: str, raw_path: str):
         from api.admin import get_whatsapp_status
         return await get_whatsapp_status(request)
 
+    for prefix in ("admin/api/certificate-preview", "api/admin/certificate-preview"):
+        if clean_path.startswith(prefix):
+            from api.admin import get_certificate_preview
+            return await get_certificate_preview(request, fmt="pdf" if clean_path.endswith(".pdf") else "png")
+
     for prefix in ("admin/api/certificate/", "api/admin/certificate/"):
         if clean_path.startswith(prefix):
             cert_part = unquote(clean_path[len(prefix):].strip("/"))
@@ -526,7 +531,7 @@ async def handle_text(wa_id: str, raw: str) -> None:
                 await deliver_lesson(wa_id, lesson)
             return
 
-    # lesson phase: check if learner is responding to an interactive reflection question or prompt sandbox
+    # lesson phase: check if learner is responding to an interactive reflection question
     if phase == "lesson":
         awaiting = cur.get("awaiting_response")
         if awaiting in ("what_is_ai", "everyday_ai_use"):
@@ -544,31 +549,8 @@ async def handle_text(wa_id: str, raw: str) -> None:
             return
 
         if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
-            if not await _require_profile_or_redirect(wa_id, cur, "resume_lesson"):
-                return
-            if low in ("continue", "next", "skip", "pass", "idk", "go", "ready", "quiz", "resume"):
-                if awaiting == "prompt_sandbox":
-                    await whatsapp.send_text(
-                        wa_id,
-                        "Please type a classroom prompt to test in the sandbox first!\n"
-                        "Example: \"Create 3 warm-up questions for Grade 8 Biology using a chalkboard.\"",
-                    )
-                    return
-                if low in LESSON_GO:
-                    await advance_module_step(wa_id)
-                    return
-                await whatsapp.send_buttons(
-                    wa_id,
-                    "Type another classroom prompt to practice, or tap Start Quiz when ready:",
-                    [
-                        {"id": READY_QUIZ, "title": "Start Quiz"},
-                        {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-                    ],
-                    footer="Try another prompt or Start Quiz",
-                )
-                return
-            await _handle_sandbox_submission(wa_id, cur, text)
-            return
+            cur["awaiting_response"] = None
+            state.set_state(wa_id, cur)
 
     # lesson or resume shortcuts
     if low in LESSON_GO:
@@ -1015,35 +997,12 @@ async def deliver_step(wa_id: str, lesson: dict, step_idx: int) -> None:
 
         await whatsapp.send_buttons(
             wa_id,
-            "Section 2 complete! Ready for the Hands-On Prompt Practice Sandbox?",
+            "Module 1 sections complete! Ready to start the quiz?",
             [
-                {"id": STEP_CONTINUE, "title": "Continue"},
+                {"id": READY_QUIZ, "title": "Start Quiz"},
                 {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
             ],
-            footer="Tap Continue to practice writing prompts",
-        )
-        return
-
-    if step_idx == 4:
-        # Step 4: Interactive Prompt Practice Sandbox
-        for t in step.get("texts", []):
-            await whatsapp.send_text(wa_id, t)
-            await asyncio.sleep(0.35)
-
-        already_practiced = len(cur.get("sandbox_prompts") or []) > 0
-        cur["step_index"] = 4
-        cur["awaiting_response"] = "prompt_sandbox_done" if already_practiced else "prompt_sandbox"
-        state.set_state(wa_id, cur)
-
-        buttons = [{"id": ASK_TUTOR, "title": "Ask AI Tutor"}]
-        if already_practiced:
-            buttons.insert(0, {"id": READY_QUIZ, "title": "Start Quiz"})
-
-        await whatsapp.send_buttons(
-            wa_id,
-            "Type a classroom prompt in the chat box below to see a live AI preview:",
-            buttons,
-            footer="Type your prompt below" if not already_practiced else "Try another prompt or Start Quiz",
+            footer="Test your knowledge or ask a question",
         )
         return
 
@@ -1183,7 +1142,7 @@ async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
         await whatsapp.send_text(wa_id, f"Profile saved, *{name}*! Continuing Module 1:")
         await asyncio.sleep(0.3)
         lesson = state.current_lesson(updated)
-        if updated.get("awaiting_response") in ("what_is_ai", "everyday_ai_use", "prompt_sandbox") and lesson:
+        if updated.get("awaiting_response") in ("what_is_ai", "everyday_ai_use") and lesson:
             await _send_lesson_resume_prompt(wa_id, updated, lesson)
         else:
             await advance_module_step(wa_id)
@@ -1208,23 +1167,6 @@ async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
     state.start_unit(wa_id, curriculum.DEFAULT_UNIT_ID, restart=False)
     lesson = state.current_lesson(state.get_state(wa_id))
     await deliver_lesson(wa_id, lesson)
-
-
-async def _handle_sandbox_submission(wa_id: str, cur: dict, text: str) -> None:
-    """Evaluate the learner's classroom prompt in the AI sandbox and allow retries or Quiz start."""
-    feedback_msg = await ai_tutor.evaluate_prompt_sandbox(text, profile=cur.get("profile"))
-    state.record_sandbox_prompt(wa_id, text, feedback_msg)
-    await whatsapp.send_text(wa_id, feedback_msg)
-    await asyncio.sleep(0.4)
-    await whatsapp.send_buttons(
-        wa_id,
-        "Nice work practicing! Type another classroom prompt to try again, or tap *Start Quiz* when ready:",
-        [
-            {"id": READY_QUIZ, "title": "Start Quiz"},
-            {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-        ],
-        footer="Try another prompt or Start Quiz",
-    )
 
 
 async def _send_completion_buttons(wa_id: str, cur_state: dict) -> None:
@@ -1333,19 +1275,16 @@ async def advance_module_step(wa_id: str) -> None:
     step_idx = cur.get("step_index", 0)
     awaiting = cur.get("awaiting_response")
 
-    # Enforce typed reflection & sandbox participation before moving forward
+    # Enforce typed reflection participation before moving forward
     if awaiting in ("what_is_ai", "everyday_ai_use"):
         await whatsapp.send_text(
             wa_id,
             "Please type your answer to the question in the chat box above to continue.",
         )
         return
-    if awaiting == "prompt_sandbox":
-        await whatsapp.send_text(
-            wa_id,
-            "Please type at least one practice classroom prompt in the chat box first before starting the quiz!",
-        )
-        return
+    if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
+        cur["awaiting_response"] = None
+        state.set_state(wa_id, cur)
 
     next_step = step_idx + 1
 
@@ -1703,35 +1642,10 @@ async def _send_lesson_resume_prompt(wa_id: str, cur: dict, lesson: dict) -> Non
                 ],
                 footer="Tap Continue to proceed",
             )
-    elif step_idx == 3:
-        await whatsapp.send_buttons(
-            wa_id,
-            "Back to Section 2. Ready for the Hands-On Prompt Practice Sandbox?",
-            [
-                {"id": STEP_CONTINUE, "title": "Continue"},
-                {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-            ],
-            footer="Tap Continue to practice writing prompts",
-        )
-    elif step_idx == 4:
-        if awaiting == "prompt_sandbox":
-            await whatsapp.send_buttons(
-                wa_id,
-                "Back to Prompt Practice Sandbox! Type a classroom prompt below to see a live AI preview:",
-                [{"id": ASK_TUTOR, "title": "Ask AI Tutor"}],
-                footer="Type your prompt below",
-            )
-        else:
-            await whatsapp.send_buttons(
-                wa_id,
-                "Back to Prompt Practice Sandbox. Type another prompt or tap Start Quiz:",
-                [
-                    {"id": READY_QUIZ, "title": "Start Quiz"},
-                    {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-                ],
-                footer="Try another prompt or Start Quiz",
-            )
     else:
+        if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
+            cur["awaiting_response"] = None
+            state.set_state(wa_id, cur)
         await whatsapp.send_buttons(
             wa_id,
             "Module 1 sections complete! Ready to start the quiz?",

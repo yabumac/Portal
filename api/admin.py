@@ -279,6 +279,76 @@ async def get_single_user_json(phone_number: str, request: Request):
     return {"user": user, "history": history}
 
 
+def _render_certificate_response(
+    teacher_name: str,
+    school: str,
+    subject: str,
+    completion_date: Optional[str],
+    cert_id: str,
+    wa_id: str,
+    ext: str,
+):
+    """Render PNG or PDF certificate HTTP response via bot.certificate."""
+    from bot import certificate
+
+    safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Certificate"
+    if ext == "pdf":
+        data = certificate.generate_certificate_pdf(
+            teacher_name=teacher_name,
+            school=school,
+            subject=subject,
+            completion_date=completion_date,
+            cert_id=cert_id,
+            wa_id=wa_id,
+        )
+        return Response(
+            content=data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.pdf"'},
+        )
+
+    data = certificate.generate_certificate_png(
+        teacher_name=teacher_name,
+        school=school,
+        subject=subject,
+        completion_date=completion_date,
+        cert_id=cert_id,
+        wa_id=wa_id,
+    )
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.png"'},
+    )
+
+
+@router.get("/api/certificate-preview.png")
+@router.get("/api/certificate-preview.pdf")
+async def get_certificate_preview(request: Request, fmt: Optional[str] = None):
+    """Render a live mock Certificate PNG or PDF for admin visual inspection."""
+    if not is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    params = request.query_params
+    if fmt:
+        ext = "pdf" if fmt == "pdf" else "png"
+    else:
+        ext = "pdf" if request.url.path.lower().endswith(".pdf") else "png"
+
+    teacher_name = (params.get("name") or "Abebe Kebede Tadesse").strip() or "Abebe Kebede Tadesse"
+    school = (params.get("school") or "Bole Secondary School, Addis Ababa").strip()
+    subject = (params.get("subject") or "Grade 8 General Science").strip()
+    cert_id = (params.get("cert_id") or "ETH-MOCK-2026").strip()
+    return _render_certificate_response(
+        teacher_name=teacher_name,
+        school=school,
+        subject=subject,
+        completion_date=None,
+        cert_id=cert_id,
+        wa_id="mock-preview",
+        ext=ext,
+    )
+
+
 @router.get("/api/certificate/{cert_file}")
 async def get_certificate_file(cert_file: str, request: Request):
     """Render a learner's PNG or PDF Completion Certificate on demand for admin download/preview."""
@@ -308,34 +378,14 @@ async def get_certificate_file(cert_file: str, request: Request):
     completed_at = user.get("completed_at") or user.get("last_seen") or ""
     cert_id = user.get("certificate_id") or certificate.make_certificate_id(phone, completed_at or None)
 
-    safe_slug = "".join(c if c.isalnum() else "_" for c in teacher_name).strip("_") or "Educator"
-    if ext == "pdf":
-        data = certificate.generate_certificate_pdf(
-            teacher_name=teacher_name,
-            school=school,
-            subject=subject,
-            completion_date=completed_at or None,
-            cert_id=cert_id,
-            wa_id=phone,
-        )
-        return Response(
-            content=data,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.pdf"'},
-        )
-
-    data = certificate.generate_certificate_png(
+    return _render_certificate_response(
         teacher_name=teacher_name,
         school=school,
         subject=subject,
         completion_date=completed_at or None,
         cert_id=cert_id,
         wa_id=phone,
-    )
-    return Response(
-        content=data,
-        media_type="image/png",
-        headers={"Content-Disposition": f'inline; filename="Certificate_{safe_slug[:32]}.png"'},
+        ext=ext,
     )
 
 
@@ -596,8 +646,6 @@ async def export_users_csv(request: Request):
         "Module 1 Q3 (Can AI Be Trusted)",
         "Module 1 Reflection: What is AI",
         "Module 1 Reflection: Everyday AI Use",
-        "Prompt Sandbox Attempts",
-        "Prompt Sandbox Submissions",
         "Certificate ID",
         "Completed At (UTC)",
         "Quiz Score Summary (Correct/Attempted)",
@@ -699,8 +747,6 @@ async def export_users_csv(request: Request):
         refl_what_is_ai = (reflections.get("what_is_ai") or {}).get("answer") or "Not answered"
         refl_everyday = (reflections.get("everyday_ai_use") or {}).get("answer") or "Not answered"
         prof = u.get("profile") or {}
-        sandbox = u.get("sandbox_prompts") or []
-        sandbox_texts = " | ".join(str(s.get("prompt") or "") for s in sandbox if isinstance(s, dict)) or "None"
 
         row = [
             phone,
@@ -719,8 +765,6 @@ async def export_users_csv(request: Request):
             *mod_quiz_cols,
             refl_what_is_ai,
             refl_everyday,
-            len(sandbox),
-            sandbox_texts,
             u.get("certificate_id") or "",
             u.get("completed_at") or "",
             quiz_summary_str,
@@ -1993,6 +2037,47 @@ async def admin_dashboard(request: Request):
             </div>
         </div>
 
+        <!-- Certificate Design Live Mock Preview -->
+        <div class="chart-card" id="certMockCard" style="margin-bottom: 28px;">
+            <div class="chart-card-header" style="flex-wrap:wrap;gap:12px;border-bottom:1px solid var(--border);padding-bottom:14px;">
+                <div class="chart-title-wrap">
+                    <div style="width:38px;height:38px;border-radius:10px;background:#fef3c7;color:#92400e;display:flex;align-items:center;justify-content:center;border:1px solid #fcd34d;">
+                        <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                    </div>
+                    <div>
+                        <h2 class="chart-card-title">Completion Certificate Mock Preview</h2>
+                        <p class="chart-subtitle">Live preview of the exact PNG &amp; PDF certificate delivered to graduating teachers on WhatsApp</p>
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <button type="button" class="btn btn-primary" onclick="refreshCertPreview()">Update Mock</button>
+                    <a id="certMockPdfLink" href="/admin/api/certificate-preview.pdf" target="_blank" rel="noopener noreferrer" class="btn">Download Mock PDF</a>
+                </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(280px, 1fr));gap:24px;margin-top:18px;align-items:start;">
+                <div style="display:flex;flex-direction:column;gap:12px;">
+                    <div>
+                        <label class="msg-input-label" for="mockCertName">Sample Teacher Name</label>
+                        <input id="mockCertName" type="text" class="msg-input" value="Abebe Kebede Tadesse" placeholder="Full Name" onkeydown="if(event.key==='Enter')refreshCertPreview()">
+                    </div>
+                    <div>
+                        <label class="msg-input-label" for="mockCertSubject">Sample Subject &amp; Grade</label>
+                        <input id="mockCertSubject" type="text" class="msg-input" value="Grade 8 General Science" placeholder="Subject &amp; Grade" onkeydown="if(event.key==='Enter')refreshCertPreview()">
+                    </div>
+                    <div>
+                        <label class="msg-input-label" for="mockCertSchool">Sample School / Region</label>
+                        <input id="mockCertSchool" type="text" class="msg-input" value="Bole Secondary School, Addis Ababa" placeholder="School / Region" onkeydown="if(event.key==='Enter')refreshCertPreview()">
+                    </div>
+                    <p style="font-size:12px;color:#64748b;line-height:1.5;margin-top:4px;">
+                        Edit the sample fields above and click <b>Update Mock</b> to preview how any teacher's name, subject, and school render on their WhatsApp certificate.
+                    </p>
+                </div>
+                <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px;display:flex;justify-content:center;align-items:center;">
+                    <img id="certMockPreviewImg" src="/admin/api/certificate-preview.png" alt="Certificate Mock Preview" style="width:100%;max-width:680px;height:auto;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,0.10);background:#fdfcf8;">
+                </div>
+            </div>
+        </div>
+
         <!-- Learners Table & Live Activity Feed -->
         <div class="section-split">
             <!-- Learners Data Table -->
@@ -2087,6 +2172,9 @@ async def admin_dashboard(request: Request):
             if (exportBtn && adminPass) {{
                 exportBtn.href = `/admin/export/csv?password=${{encodeURIComponent(adminPass)}}`;
             }}
+
+            // Initialize live certificate mock preview image & PDF link with auth token
+            refreshCertPreview();
 
             // Auto-sync polling every 30 seconds
             setInterval(() => {{
@@ -2489,10 +2577,6 @@ async def admin_dashboard(request: Request):
                 const profName = prof.name ? escapeHtml(prof.name) : '<span style="color:#94a3b8;">Not set</span>';
                 const profSchool = prof.school ? escapeHtml(prof.school) : '<span style="color:#94a3b8;">Not set</span>';
                 const profSubject = prof.subject ? escapeHtml(prof.subject) : '<span style="color:#94a3b8;">Not set</span>';
-                const sandbox = u.sandbox_prompts || [];
-                const sandboxHtml = sandbox.length
-                    ? sandbox.map((s, idx) => `<div style="font-size:12px;margin-bottom:6px;padding:8px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"><b>Prompt #${{idx + 1}}:</b> ${{escapeHtml(s.prompt || '')}}</div>`).join('')
-                    : '<span style="color:#94a3b8;font-size:12px;">No sandbox prompts submitted yet</span>';
                 const certSection = u.phase === 'complete'
                     ? `<div style="display:flex;align-items:center;justify-content:space-between;background:#fefce8;border:1px solid #fde047;padding:12px 14px;border-radius:10px;margin-bottom:14px;">
                         <div style="font-size:12px;color:#854d0e;"><b>Certificate ID:</b> <span style="font-family:monospace;">${{escapeHtml(u.certificate_id || 'Pending')}}</span></div>
@@ -2515,7 +2599,7 @@ async def admin_dashboard(request: Request):
                         <div><b>Last Active:</b> ${{u.last_seen ? new Date(u.last_seen).toLocaleString() : 'Never'}}</div>
                     </div>
                     ${{certSection}}
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px;">
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px;">
                         <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:10px;">
                             <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:8px;">Survey Answers</div>
                             ${{surveyRows}}
@@ -2526,15 +2610,27 @@ async def admin_dashboard(request: Request):
                             <div style="font-size:12px;"><b>Daily AI Use:</b> ${{reflDaily}}</div>
                         </div>
                     </div>
-                    <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:10px;margin-bottom:18px;">
-                        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:8px;">Prompt Practice Sandbox (${{sandbox.length}})</div>
-                        ${{sandboxHtml}}
-                    </div>
                     <h4 style="font-size:14px;margin-bottom:12px;font-weight:700;">Chronological Learning Log (${{hist.length}} actions)</h4>
                     <div style="max-height:300px;overflow-y:auto;">${{histHtml}}</div>
                 `;
             }} catch (err) {{
                 modalBody.innerHTML = `<p style="color:#ef4444;">Error loading student details: ${{err.message}}</p>`;
+            }}
+        }}
+
+        function refreshCertPreview() {{
+            const imgEl = document.getElementById('certMockPreviewImg');
+            const pdfEl = document.getElementById('certMockPdfLink');
+            if (!imgEl && !pdfEl) return;
+            const nameVal = (document.getElementById('mockCertName')?.value || 'Abebe Kebede Tadesse').trim();
+            const subjVal = (document.getElementById('mockCertSubject')?.value || 'Grade 8 General Science').trim();
+            const schVal = (document.getElementById('mockCertSchool')?.value || 'Bole Secondary School, Addis Ababa').trim();
+            const qs = `name=${{encodeURIComponent(nameVal)}}&subject=${{encodeURIComponent(subjVal)}}&school=${{encodeURIComponent(schVal)}}&t=${{Date.now()}}`;
+            if (imgEl) {{
+                imgEl.src = adminApiUrl('/admin/api/certificate-preview.png?' + qs);
+            }}
+            if (pdfEl) {{
+                pdfEl.href = adminApiUrl('/admin/api/certificate-preview.pdf?' + qs);
             }}
         }}
 

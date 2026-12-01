@@ -182,22 +182,6 @@ UNITS = {
                             "When used responsibly, AI can make education more engaging, inclusive, and effective."
                         ],
                     },
-                    {
-                        "step_index": 4,
-                        "title": "Section 3: Prompt Practice Sandbox",
-                        "texts": [
-                            "Section 3: Hands-On Prompt Practice Sandbox\n\n"
-                            "Now it is your turn to practice! Writing clear instructions (called 'prompts') "
-                            "helps AI give you useful materials ready for your classroom.\n\n"
-                            "A strong teacher prompt includes 3 ingredients:\n"
-                            "1. Grade & Subject (e.g., Grade 7 Biology)\n"
-                            "2. Clear Task (e.g., 3 warm-up questions or a simple classroom analogy)\n"
-                            "3. Classroom Context (e.g., large class, chalkboard-only, local Ethiopian examples)\n\n"
-                            "Type a real classroom prompt below! For example:\n"
-                            "\"Create a 10-minute warm-up activity for Grade 8 Chemistry using only a chalkboard.\"\n\n"
-                            "You will receive a live AI sample output plus quick prompt coaching."
-                        ],
-                    },
                 ],
                 "closing": MODULE_1_CLOSING,
                 "body": [

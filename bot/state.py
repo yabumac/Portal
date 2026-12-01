@@ -35,7 +35,6 @@ IDLE_STATE = {
     "profile_return_to": None,
     "profile_prev_phase": None,
     "profile_prev_awaiting": None,
-    "sandbox_prompts": [],
     "certificate_id": None,
     "completed_at": None,
     "total_messages": 0,
@@ -160,7 +159,6 @@ def start_unit(wa_id: str, unit_id: str = None, restart: bool = False) -> dict:
     if restart:
         state["completed_lessons"] = []
         state["quiz_answers"] = {}
-        state["sandbox_prompts"] = []
         state["lesson_index"] = 0
         state["step_index"] = 0
         state["quiz_question_idx"] = 0
@@ -412,7 +410,7 @@ def abort_assessment(wa_id: str) -> None:
     db.log_activity(wa_id, "assessment_aborted", "Exited AI Self-Assessment")
 
 
-# --- Teacher Profile Onboarding & Sandbox -----------------------------------
+# --- Teacher Profile Onboarding ----------------------------------------------
 
 PROFILE_FIELDS = ("name", "school", "subject")
 
@@ -522,23 +520,6 @@ def abort_profile(wa_id: str) -> None:
     })
     set_state(wa_id, state)
     db.log_activity(wa_id, "profile_aborted", "Exited teacher profile onboarding")
-
-
-def record_sandbox_prompt(wa_id: str, prompt_text: str, response_text: str) -> int:
-    """Record a teacher's prompt sandbox attempt and transition awaiting_response to allow quiz start."""
-    state = get_state(wa_id)
-    entries = list(state.get("sandbox_prompts") or [])
-    entries.append({
-        "prompt": str(prompt_text or "").strip()[:500],
-        "response": str(response_text or "").strip()[:1200],
-    })
-    state["sandbox_prompts"] = entries[-10:]
-    state["phase"] = "lesson"
-    state["step_index"] = 4
-    state["awaiting_response"] = "prompt_sandbox_done"
-    set_state(wa_id, state)
-    db.log_activity(wa_id, "sandbox_practiced", f"Prompt #{len(state['sandbox_prompts'])}: {prompt_text.strip()[:90]}")
-    return len(state["sandbox_prompts"])
 
 
 # --- Reset / Admin helpers ---------------------------------------------------
