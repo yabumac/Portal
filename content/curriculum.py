@@ -172,7 +172,7 @@ UNITS = {
                         "title": "Section 2: Overview of AI in Education",
                         "video_file": "mod1_section2.mp4",
                         "caption": "Section 2: Overview of AI in Education & Ethiopian Context",
-                        "image_files": ["mod1_education.jpg", "mod1_opportunities.jpg"],
+                        "image_files": ["mod1_education.jpg"],
                         "texts": [
                             "Section 2: Overview of AI in Education\n\n"
                             "Artificial Intelligence (AI) is changing how teachers teach, how students learn, and how schools are managed. "
@@ -180,6 +180,26 @@ UNITS = {
                             "It can also support students through personalized learning, explanations, and access to educational resources. "
                             "For school leaders, AI can help organize information, analyze school data, and support decision-making. "
                             "When used responsibly, AI can make education more engaging, inclusive, and effective."
+                        ],
+                        "question": "Q: For what purpose do you use AI as a teacher?",
+                        "prompt_note": "Take a moment to type your thoughts below (e.g. lesson preparation, quizzes, student feedback, translating concepts):",
+                        "feedback": (
+                            "Thank you for sharing! Used responsibly, AI helps save preparation time, develop learning materials, "
+                            "and support diverse student needs while keeping teachers at the heart of learning."
+                        ),
+                    },
+                    {
+                        "step_index": 4,
+                        "title": "Section 3: Opportunities and Limitations of AI",
+                        "image_file": "mod1_opportunities.jpg",
+                        "caption": "Opportunities and Limitations of AI",
+                        "texts": [
+                            "Section 3: Opportunities and Limitations of AI\n\n"
+                            "Artificial Intelligence (AI) offers many opportunities to improve teaching, learning, and school management. "
+                            "It can save time, support lesson preparation, provide learning resources, give quick feedback, and help teachers meet different student needs. "
+                            "However, AI also has limitations. It can sometimes provide incorrect information, produce biased results, require internet access, and raise concerns about privacy and data security. "
+                            "AI cannot replace teachers' professional judgment, creativity, and human connection with students. "
+                            "Therefore, teachers should use AI as a helpful tool while checking its information and using it responsibly."
                         ],
                     },
                 ],
@@ -195,6 +215,11 @@ UNITS = {
                     "Section 2: Overview of AI in Education:\n"
                     "AI helps teachers prepare lesson plans, develop learning materials, create assessments, and provide feedback. "
                     "It also supports personalized learning and school management.",
+                    "Section 3: Opportunities and Limitations of AI:\n"
+                    "Artificial Intelligence (AI) offers many opportunities to improve teaching, learning, and school management. "
+                    "It can save time, support lesson preparation, provide learning resources, give quick feedback, and help teachers meet different student needs. "
+                    "However, AI also has limitations: incorrect information, biased results, internet requirements, and privacy/data security concerns. "
+                    "AI cannot replace teachers' professional judgment, creativity, and human connection with students. Teachers should verify information and use it responsibly.",
                 ],
                 "quiz": [
                     {

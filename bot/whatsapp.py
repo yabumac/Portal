@@ -255,12 +255,13 @@ async def send_list(
     for section in sections[:2]:
         cleaned_rows = []
         for row in section.get("rows", [])[:10]:
-            cleaned_rows.append(
-                {
-                    "id": _clip(str(row["id"]), _MAX_ROW_ID),
-                    "title": _clip(str(row["title"]), _MAX_ROW_TITLE),
-                }
-            )
+            row_obj = {
+                "id": _clip(str(row["id"]), _MAX_ROW_ID),
+                "title": _clip(str(row["title"]), _MAX_ROW_TITLE),
+            }
+            if row.get("description"):
+                row_obj["description"] = _clip(str(row["description"]), 72)
+            cleaned_rows.append(row_obj)
         validated_sections.append(
             {
                 "title": _clip(section.get("title", "Options"), _MAX_SECTION_TITLE),

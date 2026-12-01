@@ -646,6 +646,7 @@ async def export_users_csv(request: Request):
         "Module 1 Q3 (Can AI Be Trusted)",
         "Module 1 Reflection: What is AI",
         "Module 1 Reflection: Everyday AI Use",
+        "Module 1 Section 2 Reflection: AI as a Teacher",
         "Certificate ID",
         "Completed At (UTC)",
         "Quiz Score Summary (Correct/Attempted)",
@@ -746,6 +747,7 @@ async def export_users_csv(request: Request):
         reflections = u.get("reflection_answers") or {}
         refl_what_is_ai = (reflections.get("what_is_ai") or {}).get("answer") or "Not answered"
         refl_everyday = (reflections.get("everyday_ai_use") or {}).get("answer") or "Not answered"
+        refl_teacher_ai = (reflections.get("teacher_ai_use") or {}).get("answer") or "Not answered"
         prof = u.get("profile") or {}
 
         row = [
@@ -765,6 +767,7 @@ async def export_users_csv(request: Request):
             *mod_quiz_cols,
             refl_what_is_ai,
             refl_everyday,
+            refl_teacher_ai,
             u.get("certificate_id") or "",
             u.get("completed_at") or "",
             quiz_summary_str,
@@ -2573,6 +2576,7 @@ async def admin_dashboard(request: Request):
                 const refl = u.reflection_answers || {{}};
                 const reflWhat = (refl.what_is_ai && refl.what_is_ai.answer) ? escapeHtml(refl.what_is_ai.answer) : '<span style="color:#94a3b8;">Not answered</span>';
                 const reflDaily = (refl.everyday_ai_use && refl.everyday_ai_use.answer) ? escapeHtml(refl.everyday_ai_use.answer) : '<span style="color:#94a3b8;">Not answered</span>';
+                const reflTeacher = (refl.teacher_ai_use && refl.teacher_ai_use.answer) ? escapeHtml(refl.teacher_ai_use.answer) : '<span style="color:#94a3b8;">Not answered</span>';
                 const prof = u.profile || {{}};
                 const profName = prof.name ? escapeHtml(prof.name) : '<span style="color:#94a3b8;">Not set</span>';
                 const profSchool = prof.school ? escapeHtml(prof.school) : '<span style="color:#94a3b8;">Not set</span>';
@@ -2607,7 +2611,8 @@ async def admin_dashboard(request: Request):
                         <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:10px;">
                             <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:8px;">Short-Answer Reflections</div>
                             <div style="font-size:12px;margin-bottom:6px;"><b>What is AI:</b> ${{reflWhat}}</div>
-                            <div style="font-size:12px;"><b>Daily AI Use:</b> ${{reflDaily}}</div>
+                            <div style="font-size:12px;margin-bottom:6px;"><b>Daily AI Use:</b> ${{reflDaily}}</div>
+                            <div style="font-size:12px;"><b>AI as a Teacher:</b> ${{reflTeacher}}</div>
                         </div>
                     </div>
                     <h4 style="font-size:14px;margin-bottom:12px;font-weight:700;">Chronological Learning Log (${{hist.length}} actions)</h4>

@@ -590,16 +590,22 @@ async def evaluate_reflection(
     constructively guiding improvements when needed, and pairing it cleanly with
     the course's official answer/takeaway.
     """
-    profile_ctx = _format_profile_context(profile)
+    teacher_name = str((profile or {}).get("name") or "").strip()
+    greeting_rule = (
+        f"Start your response naturally with 'Hi {teacher_name},' (NEVER use 'Selam')."
+        if teacher_name
+        else "Start your response warmly with 'Hi,' (NEVER use 'Selam')."
+    )
     coach_sys = (
-        "You are a warm, observant Ethiopian teacher trainer giving real-time feedback on a short reflection answer in WhatsApp.\n"
+        "You are a warm, observant teacher trainer giving real-time feedback on a short reflection answer in WhatsApp.\n"
+        f"{greeting_rule}\n"
         "Respond directly to what the teacher actually wrote:\n"
         "1. Acknowledge specifically what they mentioned (quote or reference their idea/tool/example).\n"
         "2. If their point is accurate or thoughtful, praise what they got right and build on it briefly.\n"
         "3. If their answer is partial, off-track, very brief, or lists a non-AI tool (like a basic calculator), "
         "gently encourage what they tried (e.g., 'Good try connecting it to...') and clarify a stronger perspective or better approach.\n"
-        "4. Write ONLY 2 to 3 natural sentences of personalized coaching. Do NOT repeat the official course answer verbatim because it will be appended right after your feedback."
-        f"{profile_ctx}"
+        "4. Write ONLY 2 to 3 natural sentences of personalized coaching. Do NOT repeat the official course answer verbatim because it will be appended right after your feedback.\n"
+        "5. Do NOT mention their school, city, region, or subject unless they explicitly brought it up in their reflection answer."
     )
     prompt = (
         f"Course Question: {question}\n"
@@ -627,7 +633,8 @@ async def evaluate_reflection(
     label = "Course Definition:" if mode == "what_is_ai" else "Key Takeaway:"
     if ai_coaching:
         return f"{ai_coaching.strip()}\n\n{label}\n{reference_answer}"
-    return f"Thank you for sharing your answer!\n\n{label}\n{reference_answer}"
+    prefix = f"Hi {teacher_name}, thank you for sharing your answer!" if teacher_name else "Hi, thank you for sharing your answer!"
+    return f"{prefix}\n\n{label}\n{reference_answer}"
 
 
 async def diagnose_gemini(test_prompt: Optional[str] = None) -> dict:

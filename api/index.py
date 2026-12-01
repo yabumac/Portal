@@ -534,16 +534,16 @@ async def handle_text(wa_id: str, raw: str) -> None:
     # lesson phase: check if learner is responding to an interactive reflection question
     if phase == "lesson":
         awaiting = cur.get("awaiting_response")
-        if awaiting in ("what_is_ai", "everyday_ai_use"):
+        if awaiting in ("what_is_ai", "everyday_ai_use", "teacher_ai_use"):
             if not await _require_profile_or_redirect(wa_id, cur, "resume_lesson"):
                 return
             if low in ("continue", "next", "skip", "pass", "idk", "go", "ready", "quiz", "resume"):
-                nudge = (
-                    "Please type your answer or thoughts about what AI means to you to continue:"
-                    if awaiting == "what_is_ai"
-                    else "Please type your thoughts on how you use AI (e.g. search, translation, writing, maps) to continue:"
-                )
-                await whatsapp.send_text(wa_id, nudge)
+                nudges = {
+                    "what_is_ai": "Please type your answer or thoughts about what AI means to you to continue:",
+                    "everyday_ai_use": "Please type your thoughts on how you use AI (e.g. search, translation, writing, maps) to continue:",
+                    "teacher_ai_use": "Please type how you use or plan to use AI as a teacher to continue:",
+                }
+                await whatsapp.send_text(wa_id, nudges[awaiting])
                 return
             await _handle_reflection_submission(wa_id, cur, awaiting, text)
             return
@@ -778,14 +778,17 @@ async def send_menu(wa_id: str, fresh: bool = True) -> None:
         )
     )
 
+    prof_name = ((cur.get("profile") or {}).get("name") or "").strip()
+    welcome_line = f"Welcome back to EdTech Hub, {prof_name}." if prof_name else "Welcome back to EdTech Hub."
+
     if fresh:
         if is_completed:
             await whatsapp.send_text(
                 wa_id,
-                "Welcome back to EdTech Hub.\n\n"
+                f"{welcome_line}\n\n"
                 "You have completed Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia!\n\n"
-                "There are no further modules to continue. You can ask the AI Tutor questions, "
-                "or review and restart the module below:",
+                "There are no further modules to continue. You can claim your certificate, ask the AI Tutor, "
+                "take the AI Readiness Survey, or review and restart the module below:",
             )
         elif has_progress:
             lesson = state.current_lesson(cur)
@@ -793,7 +796,7 @@ async def send_menu(wa_id: str, fresh: bool = True) -> None:
             total_mods = curriculum.total_lessons(cur.get("unit_id") or curriculum.DEFAULT_UNIT_ID) or 1
             await whatsapp.send_text(
                 wa_id,
-                f"Welcome back to EdTech Hub.\n\n"
+                f"{welcome_line}\n\n"
                 f"You are currently on: {lesson_title} (Completed {len(completed)}/{total_mods} modules).\n\n"
                 f"Choose an option below to continue where you left off:",
             )
@@ -815,22 +818,24 @@ async def send_menu(wa_id: str, fresh: bool = True) -> None:
             await asyncio.sleep(0.3)
     else:
         if is_completed:
+            completed_intro = f"Welcome back, {prof_name}!\n\nCourse Completed:" if prof_name else "Course Completed:"
             await whatsapp.send_text(
                 wa_id,
-                "Course Completed:\n\n"
+                f"{completed_intro}\n\n"
                 "You have finished Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia. "
                 "There are no further modules to continue. "
-                "You can ask the AI Tutor questions, or review and restart the module below:",
+                "Choose any option below:",
             )
         else:
             await whatsapp.send_text(wa_id, "Main menu:")
 
     if is_completed:
-        buttons = [
-            {"id": GET_CERT, "title": "Get Certificate"},
-            {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-            {"id": RESTART, "title": "Review / Restart"},
-        ]
+        await _send_completed_options(
+            wa_id,
+            header="EdTech Hub" if fresh else "Main Menu",
+            body="Choose an option:",
+        )
+        return
     elif has_progress:
         buttons = [
             {"id": RESUME, "title": "Continue Course"},
@@ -965,7 +970,7 @@ async def deliver_step(wa_id: str, lesson: dict, step_idx: int) -> None:
         return
 
     if step_idx == 3:
-        # Step 3: Section 2: Overview of AI in Education
+        # Step 3: Section 2: Overview of AI in Education + Brainstorm question
         for t in step.get("texts", []):
             await whatsapp.send_text(wa_id, t)
             await asyncio.sleep(0.35)
@@ -981,18 +986,54 @@ async def deliver_step(wa_id: str, lesson: dict, step_idx: int) -> None:
                 logger.warning("Failed to send video for step 3: %s", e)
 
         img_list = step.get("image_files", [])
-        captions = ["AI in Education", "Opportunities and Limitations of AI"]
-        for idx, im in enumerate(img_list):
+        for im in img_list:
             try:
                 i_url = get_public_media_url(im)
-                cap = captions[idx] if idx < len(captions) else "AI in Education"
-                await whatsapp.send_media(wa_id, "image", i_url, caption=cap)
+                await whatsapp.send_media(wa_id, "image", i_url, caption="AI in Education")
                 await asyncio.sleep(0.4)
             except Exception as e:
                 logger.warning("Failed to send image for step 3: %s", e)
 
-        cur["awaiting_response"] = None
+        q_text = step.get("question", "Q: For what purpose do you use AI as a teacher?")
+        note = step.get(
+            "prompt_note",
+            "Take a moment to type your thoughts below (e.g. lesson preparation, quizzes, student feedback, translating concepts):",
+        )
+        await whatsapp.send_text(wa_id, f"{q_text}\n\n{note}")
+        await asyncio.sleep(0.3)
+
+        cur["awaiting_response"] = "teacher_ai_use"
         cur["step_index"] = 3
+        state.set_state(wa_id, cur)
+
+        await whatsapp.send_buttons(
+            wa_id,
+            "Please type your answer in the chat box below:",
+            [
+                {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+            ],
+            footer="Type your answer to continue",
+        )
+        return
+
+    if step_idx == 4:
+        # Step 4: Section 3: Opportunities and Limitations of AI
+        for t in step.get("texts", []):
+            await whatsapp.send_text(wa_id, t)
+            await asyncio.sleep(0.35)
+
+        img = step.get("image_file")
+        if img:
+            try:
+                i_url = get_public_media_url(img)
+                cap = step.get("caption") or "Opportunities and Limitations of AI"
+                await whatsapp.send_media(wa_id, "image", i_url, caption=cap)
+                await asyncio.sleep(0.4)
+            except Exception as e:
+                logger.warning("Failed to send image for step 4: %s", e)
+
+        cur["awaiting_response"] = None
+        cur["step_index"] = 4
         state.set_state(wa_id, cur)
 
         await whatsapp.send_buttons(
@@ -1028,6 +1069,15 @@ async def _handle_reflection_submission(wa_id: str, cur: dict, awaiting: str, te
                 "language translation, face recognition, and ChatGPT), making activities easier, faster, and more convenient."
             ),
             "next_prompt": "Ready for Section 2 (Overview of AI in Education)?",
+        },
+        "teacher_ai_use": {
+            "log_prefix": "Teacher AI Use",
+            "question": "Q: For what purpose do you use AI as a teacher?",
+            "reference": (
+                "AI can support teachers with lesson planning, developing learning materials, creating quizzes and assessments, "
+                "explaining difficult ideas, and providing quick feedback — saving time while you remain in charge."
+            ),
+            "next_prompt": "Ready for Section 3 (Opportunities and Limitations of AI)?",
         },
     }
     cfg = configs[awaiting]
@@ -1142,7 +1192,7 @@ async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
         await whatsapp.send_text(wa_id, f"Profile saved, *{name}*! Continuing Module 1:")
         await asyncio.sleep(0.3)
         lesson = state.current_lesson(updated)
-        if updated.get("awaiting_response") in ("what_is_ai", "everyday_ai_use") and lesson:
+        if updated.get("awaiting_response") in ("what_is_ai", "everyday_ai_use", "teacher_ai_use") and lesson:
             await _send_lesson_resume_prompt(wa_id, updated, lesson)
         else:
             await advance_module_step(wa_id)
@@ -1169,20 +1219,34 @@ async def _handle_profile_submission(wa_id: str, cur: dict, text: str) -> None:
     await deliver_lesson(wa_id, lesson)
 
 
-async def _send_completion_buttons(wa_id: str, cur_state: dict) -> None:
-    """Send the 3 post-completion interactive actions cleanly within Meta's button cap."""
-    has_survey = len(cur_state.get("assessment_answers") or {}) >= len(curriculum.ASSESSMENT)
-    end_buttons = [
-        {"id": GET_CERT, "title": "Get Certificate"},
-        {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-        {"id": RESTART if has_survey else ASSESS, "title": "Review / Restart" if has_survey else "Take Survey"},
+async def _send_completed_options(
+    wa_id: str,
+    header: str = "Course Complete",
+    body: Optional[str] = None,
+) -> None:
+    """Send all 4 post-completion actions via WhatsApp Interactive List (surpassing 3-button cap cleanly)."""
+    rows = [
+        {"id": GET_CERT, "title": "Get Certificate", "description": "Download your PNG & PDF certificate"},
+        {"id": ASK_TUTOR, "title": "Ask AI Tutor", "description": "Chat with your AI teaching assistant"},
+        {"id": ASSESS, "title": "Take AI Survey", "description": "Take or update the AI Readiness Survey"},
+        {"id": RESTART, "title": "Review / Restart", "description": "Restart Module 1 from the beginning"},
     ]
-    await whatsapp.send_buttons(
+    await whatsapp.send_list(
         wa_id,
-        "Course Complete! Choose an option below:",
-        end_buttons,
+        body or "Choose an option below:",
+        button_text="Choose Option",
+        sections=[{"title": "Course Complete Options", "rows": rows}],
+        header=header,
+        footer="Tap Choose Option above",
+    )
+
+
+async def _send_completion_buttons(wa_id: str, cur_state: dict) -> None:
+    """Send post-completion menu with Certificate, AI Tutor, AI Readiness Survey, and Review/Restart."""
+    await _send_completed_options(
+        wa_id,
         header="Course Complete",
-        footer="Tap an option",
+        body="Course Complete! Choose an option below:",
     )
 
 
@@ -1276,7 +1340,7 @@ async def advance_module_step(wa_id: str) -> None:
     awaiting = cur.get("awaiting_response")
 
     # Enforce typed reflection participation before moving forward
-    if awaiting in ("what_is_ai", "everyday_ai_use"):
+    if awaiting in ("what_is_ai", "everyday_ai_use", "teacher_ai_use"):
         await whatsapp.send_text(
             wa_id,
             "Please type your answer to the question in the chat box above to continue.",
@@ -1642,6 +1706,31 @@ async def _send_lesson_resume_prompt(wa_id: str, cur: dict, lesson: dict) -> Non
                 ],
                 footer="Tap Continue to proceed",
             )
+    elif step_idx == 3:
+        if awaiting == "teacher_ai_use":
+            step = steps[3]
+            q_text = step.get("question", "Q: For what purpose do you use AI as a teacher?")
+            note = step.get(
+                "prompt_note",
+                "Take a moment to type your thoughts below (e.g. lesson preparation, quizzes, student feedback, translating concepts):",
+            )
+            await whatsapp.send_text(wa_id, f"Back to Section 2:\n\n{q_text}\n\n{note}")
+            await whatsapp.send_buttons(
+                wa_id,
+                "Please type your answer in the chat box below:",
+                [{"id": ASK_TUTOR, "title": "Ask AI Tutor"}],
+                footer="Type your answer to continue",
+            )
+        else:
+            await whatsapp.send_buttons(
+                wa_id,
+                "Back to Section 2. Ready for Section 3 (Opportunities and Limitations of AI)?",
+                [
+                    {"id": STEP_CONTINUE, "title": "Continue"},
+                    {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
+                ],
+                footer="Tap Continue to proceed",
+            )
     else:
         if awaiting in ("prompt_sandbox", "prompt_sandbox_done"):
             cur["awaiting_response"] = None
@@ -1794,15 +1883,10 @@ async def handle_ai_fallback(wa_id: str, question: str) -> None:
     elif phase == "quiz" and lesson:
         await send_quiz(wa_id)
     elif phase == "complete" or state.is_course_complete(cur):
-        await whatsapp.send_buttons(
+        await _send_completed_options(
             wa_id,
-            "You have completed Introduction to Artificial Intelligence (AI) for Teachers in Ethiopia!",
-            [
-                {"id": GET_CERT, "title": "Get Certificate"},
-                {"id": ASK_TUTOR, "title": "Ask AI Tutor"},
-                {"id": RESTART, "title": "Review / Restart"},
-            ],
-            footer="Tap an option or keep chatting",
+            header="Course Complete",
+            body="You have completed AI for Teachers! Choose an option below:",
         )
     else:
         await whatsapp.send_buttons(
